@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rfiles — HTML Reference Mock</title>
+  <!-- Source revision: retblast/meniscus 5b62d2ee92e046d5875ff14080b8fb268f263bbf -->
+  <link rel="stylesheet" href="../../../meniscus/docs/mocks/kit/tokens.css">
+  <link rel="stylesheet" href="../../../meniscus/docs/mocks/kit/states.css">
+  <link rel="stylesheet" href="../../../meniscus/docs/mocks/kit/components.css">
+  <style>
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: system-ui, -apple-system, sans-serif;
+      color: var(--mn-ink);
+      background:
+        radial-gradient(circle at 18% 20%, #dbe9f6 0%, transparent 45%),
+        radial-gradient(circle at 82% 78%, #e9efe4 0%, transparent 48%),
+        #dfe6ee;
+      min-height: 100vh;
+      box-sizing: border-box;
+    }
+
+    .rf-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 14px;
+      font-size: 12px;
+      color: var(--mn-ink-2);
+    }
+
+    .rf-window {
+      width: 1280px;
+      max-width: 100%;
+      height: 760px;
+      display: flex;
+      flex-direction: column;
+      border-radius: var(--mn-radius-window);
+      overflow: hidden;
+      position: relative;
+      box-shadow: 0 20px 60px rgba(24, 34, 46, 0.16);
+      border: 1px solid var(--mn-glass-hairline);
+      background: rgba(250, 250, 249, 0.52);
+      backdrop-filter: blur(18px);
+    }
+
+    .rf-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--mn-glass-hairline);
+    }
+
+    .rf-breadcrumbs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex: 1;
+      min-width: 0;
+      padding: 0 8px;
+      height: 34px;
+      font-size: 13px;
+    }
+
+    .rf-tab-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--mn-glass-hairline);
+    }
+
+    .rf-tab-strip[hidden] {
+      display: none;
+    }
+
+    .rf-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .rf-sidebar {
+      width: 224px;
+      padding: 10px;
+      border-right: 1px solid var(--mn-glass-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      overflow-y: auto;
+    }
+
+    .rf-section-label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--mn-ink-2);
+      padding: 8px 10px 4px;
+    }
+
+    .rf-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      background: rgba(247, 245, 240, 0.65);
+    }
+
+    .rf-viewport {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: 12px;
+    }
+
+    .rf-status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      font-size: 12px;
+      color: var(--mn-ink-2);
+      border-top: 1px solid var(--mn-glass-hairline);
+    }
+
+    .rf-picker-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-top: 1px solid var(--mn-glass-hairline);
+      background: rgba(250, 250, 249, 0.72);
+    }
+
+    .rf-picker-bar[hidden] {
+      display: none;
+    }
+
+    .rf-preview-overlay {
+      position: absolute;
+      inset: 28px;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 12px;
+      border-radius: var(--mn-radius-container);
+      background: rgba(253, 255, 253, 0.86);
+      border: 1px solid var(--mn-glass-hairline);
+      box-shadow: 0 18px 48px rgba(24, 34, 46, 0.22);
+      backdrop-filter: blur(22px);
+    }
+
+    .rf-preview-overlay[hidden] {
+      display: none;
+    }
+
+    .rf-preview-stage {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: var(--mn-radius-group);
+      background: var(--mn-paper);
+      border: 1px solid var(--mn-paper-edge);
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 13px;
+      padding: 16px;
+      overflow: auto;
+    }
+
+    .rf-menu-float {
+      position: absolute;
+      right: 28px;
+      top: 96px;
+      z-index: 15;
+    }
+
+    .rf-menu-float[hidden] {
+      display: none;
+    }
+
+    .rf-drag-sample {
+      position: absolute;
+      left: 340px;
+      bottom: 64px;
+      z-index: 18;
+      pointer-events: none;
+    }
+
+    .rf-drag-sample[hidden] {
+      display: none;
+    }
+
+    .rf-error-banner {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px;
+      margin-bottom: 10px;
+      border-radius: var(--mn-radius-button);
+      background: var(--mn-danger-wash);
+      color: var(--mn-danger);
+      font-size: 13px;
+    }
+
+    .rf-error-banner[hidden] {
+      display: none;
+    }
+
+    .rf-empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      color: var(--mn-ink-2);
+      gap: 6px;
+      font-size: 14px;
+    }
+
+    .rf-empty[hidden] {
+      display: none;
+    }
+
+    .rf-grid-wrap {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+      gap: 10px;
+    }
+
+    .rf-grid-wrap[hidden], .rf-table-wrap[hidden] {
+      display: none;
+    }
+
+    .rf-table-wrap table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    .rf-tabular {
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <div class="rf-meta" id="mock-meta" data-viewport="1280x760" data-scale="1x">
+    <strong>rfiles mock</strong>
+    <span>meniscus rev: <code>5b62d2ee</code></span>
+    <span>viewport: 1280×760</span>
+    <span>fonts: system-ui / monospace</span>
+    <button class="mn-btn mn-pebble" id="toggle-view" type="button">View: List</button>
+    <button class="mn-btn mn-pebble" id="toggle-tabs" type="button">Tabs: 1 (hidden)</button>
+    <button class="mn-btn mn-pebble" id="toggle-picker" type="button">Mode: Normal</button>
+    <button class="mn-btn mn-pebble" id="toggle-preview" type="button">Preview: Off</button>
+    <button class="mn-btn mn-pebble" id="toggle-menu" type="button">Menu: Off</button>
+    <button class="mn-btn mn-pebble" id="toggle-drag" type="button">Drag: Off</button>
+    <button class="mn-btn mn-pebble" id="toggle-fixture" type="button">Fixture: Mixed</button>
+  </div>
+
+  <main class="rf-window mn-card" id="rfiles-window" role="application" aria-label="rfiles file manager">
+    <!-- Top Chrome -->
+    <header class="rf-header" id="rfiles-header">
+      <button class="mn-btn mn-pebble" id="nav-back" type="button" aria-label="Back">←</button>
+      <button class="mn-btn mn-pebble" id="nav-forward" type="button" aria-label="Forward" disabled>→</button>
+      <button class="mn-btn mn-pebble" id="nav-up" type="button" aria-label="Up">↑</button>
+
+      <div class="mn-sea-field rf-breadcrumbs" id="path-bar" role="navigation" aria-label="Location">
+        <button class="mn-btn mn-pebble" id="crumb-home" type="button">Home</button>
+        <span aria-hidden="true">/</span>
+        <button class="mn-btn mn-pebble" id="crumb-projects" type="button">Documents</button>
+        <span aria-hidden="true">/</span>
+        <button class="mn-btn mn-pebble" id="crumb-current" type="button" aria-current="location">rfiles</button>
+      </div>
+
+      <button class="mn-btn mn-pebble" id="action-search" type="button" aria-label="Search">Search</button>
+      <button class="mn-btn mn-pebble" id="action-view-mode" type="button" aria-label="Toggle list or grid">List / Grid</button>
+      <button class="mn-btn mn-pebble" id="action-new-tab" type="button" aria-label="New tab">+</button>
+    </header>
+
+    <!-- Sea-glass Pebble tab strip (auto-hidden when only 1 tab is open) -->
+    <nav class="rf-tab-strip mn-tab-group" id="rfiles-tab-strip" aria-label="Open folders" hidden>
+      <button class="mn-tab mn-pebble" id="tab-0" type="button" aria-selected="true">rfiles</button>
+      <button class="mn-tab mn-pebble" id="tab-1" type="button" aria-selected="false">Downloads</button>
+      <button class="mn-tab mn-pebble" id="tab-2" type="button" aria-selected="false">Pictures</button>
+    </nav>
+
+    <div class="rf-body">
+      <!-- Sidebar -->
+      <aside class="rf-sidebar" id="rfiles-sidebar" aria-label="Places and volumes">
+        <div class="rf-section-label">Places</div>
+        <button class="mn-row" id="place-home" type="button" aria-selected="false">Home</button>
+        <button class="mn-row" id="place-docs" type="button" aria-selected="true">Documents</button>
+        <button class="mn-row" id="place-downloads" type="button" aria-selected="false">Downloads</button>
+        <button class="mn-row mn-drop-target" id="place-pictures" type="button" data-state="valid" aria-selected="false">Pictures (drop target)</button>
+        <button class="mn-row" id="place-trash" type="button" aria-selected="false">Trash</button>
+
+        <div class="rf-section-label">Volumes</div>
+        <button class="mn-row" id="vol-nvme" type="button" aria-selected="false">NVMe Data · 128 GB free</button>
+      </aside>
+
+      <!-- Main content area -->
+      <section class="rf-main" id="rfiles-browser" aria-label="Folder contents">
+        <div class="rf-viewport" id="rfiles-viewport" tabindex="0">
+          <div class="rf-error-banner" id="error-banner" role="alert" hidden>
+            Permission denied: cannot read <code>/root/private</code>
+          </div>
+
+          <div class="rf-empty" id="empty-state" hidden>
+            <strong>This folder is empty</strong>
+            <span>Drop files here or press Ctrl+Shift+N to create a folder.</span>
+          </div>
+
+          <!-- Virtualized list view -->
+          <div class="rf-table-wrap mn-table" id="list-view" role="grid" aria-label="Files table">
+            <div class="mn-table-header" role="row">
+              <span role="columnheader">Name ▲</span>
+              <span role="columnheader">Size</span>
+              <span role="columnheader">Type</span>
+              <span role="columnheader">Modified</span>
+            </div>
+            <div class="mn-table-row" id="row-0" role="row" aria-selected="false">
+              <span>src/</span><span class="rf-tabular">8 items</span><span>Folder</span><span class="rf-tabular">Today 18:45</span>
+            </div>
+            <div class="mn-table-row" id="row-1" role="row" aria-selected="true" data-focused="true">
+              <span>architecture-notes.md</span><span class="rf-tabular">14.2 KB</span><span>Markdown</span><span class="rf-tabular">Today 18:40</span>
+            </div>
+            <div class="mn-table-row" id="row-2" role="row" aria-selected="false">
+              <span>preview-sample.png</span><span class="rf-tabular">2.4 MB</span><span>PNG image</span><span class="rf-tabular">Yesterday</span>
+            </div>
+            <div class="mn-table-row" id="row-3" role="row" aria-selected="false">
+              <span>demo-clip.mp4</span><span class="rf-tabular">18.6 MB</span><span>MP4 video</span><span class="rf-tabular">Dec 22</span>
+            </div>
+          </div>
+
+          <!-- Virtualized grid view -->
+          <div class="rf-grid-wrap mn-grid" id="grid-view" role="grid" aria-label="Files grid" hidden>
+            <div class="mn-grid-cell" id="cell-0" role="gridcell" aria-selected="false">src/</div>
+            <div class="mn-grid-cell" id="cell-1" role="gridcell" aria-selected="true">architecture-notes.md</div>
+            <div class="mn-grid-cell" id="cell-2" role="gridcell" aria-selected="false">preview-sample.png</div>
+            <div class="mn-grid-cell" id="cell-3" role="gridcell" aria-selected="false">demo-clip.mp4</div>
+          </div>
+        </div>
+
+        <footer class="rf-status" id="rfiles-status">
+          <span id="status-count" class="rf-tabular">4 items (1 selected)</span>
+          <span id="status-hint">Space: Quick Preview · Ctrl+L: Path · Ctrl+A: Select All</span>
+        </footer>
+
+        <!-- Floating context menu -->
+        <div class="mn-menu rf-menu-float" id="context-menu" role="menu" aria-label="File actions" hidden>
+          <button class="mn-menu-item mn-row" id="menu-open" type="button" role="menuitem">Open</button>
+          <button class="mn-menu-item mn-row" id="menu-open-with" type="button" role="menuitem" aria-haspopup="menu">Open With ▸</button>
+          <div class="mn-menu-separator" role="separator"></div>
+          <button class="mn-menu-item mn-row" id="menu-rename" type="button" role="menuitem">Rename</button>
+          <button class="mn-menu-item mn-row" id="menu-trash" type="button" role="menuitem">Move to Trash</button>
+        </div>
+
+        <!-- Active drag ghost -->
+        <div class="mn-drag-ghost rf-drag-sample" id="drag-ghost" hidden>
+          Moving 1 item: architecture-notes.md
+        </div>
+
+        <!-- Sushi-style Quick Preview overlay -->
+        <div class="rf-preview-overlay" id="quick-preview" role="dialog" aria-label="Quick preview" hidden>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong id="preview-title">architecture-notes.md</strong>
+            <span class="rf-tabular" style="font-size:12px;color:var(--mn-ink-2);">14.2 KB · Markdown · UTF-8</span>
+            <button class="mn-btn mn-pebble" id="preview-close" type="button" aria-label="Close preview">Close</button>
+          </div>
+          <div class="rf-preview-stage" id="preview-stage">
+            # rfiles architecture<br>
+            Single shared FileBrowserView powers both normal browsing and --picker mode.<br>
+            Press Space or Escape to close, or Arrow keys to step through files.
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 1:1 File Picker bar -->
+    <div class="rf-picker-bar" id="picker-bar" hidden>
+      <label for="picker-filename" style="font-size:13px;">Name:</label>
+      <input class="mn-sea-field" id="picker-filename" type="text" value="architecture-notes.md" style="flex:1;height:34px;padding:0 10px;border:1px solid var(--mn-paper-field-edge);">
+      <select class="mn-sea-field" id="picker-filter" aria-label="File type filter" style="height:34px;padding:0 10px;">
+        <option>Markdown &amp; Text (*.md, *.txt)</option>
+        <option>Images (*.png, *.jpg, *.webp)</option>
+        <option>All files (*)</option>
+      </select>
+      <button class="mn-btn mn-pebble" id="picker-cancel" type="button">Cancel</button>
+      <button class="mn-btn mn-pebble" id="picker-accept" type="button" style="background:var(--mn-accent);color:var(--mn-ink-inverse);">Open</button>
+    </div>
+  </main>
+
+  <script src="../../../meniscus/docs/mocks/kit/controls.js"></script>
+  <script>
+    const byId = (id) => document.getElementById(id);
+    let view = "list";
+    let multiTabs = false;
+    let picker = false;
+    let preview = false;
+    let menu = false;
+    let drag = false;
+    const fixtures = ["mixed", "empty", "dense-10k", "error"];
+    let fixtureIdx = 0;
+
+    byId("toggle-view").addEventListener("click", () => {
+      view = view === "list" ? "grid" : "list";
+      byId("list-view").hidden = view !== "list";
+      byId("grid-view").hidden = view !== "grid";
+      byId("toggle-view").textContent = view === "list" ? "View: List" : "View: Grid";
+    });
+
+    byId("toggle-tabs").addEventListener("click", () => {
+      multiTabs = !multiTabs;
+      byId("rfiles-tab-strip").hidden = !multiTabs;
+      byId("toggle-tabs").textContent = multiTabs ? "Tabs: 3 (shown)" : "Tabs: 1 (hidden)";
+    });
+
+    byId("toggle-picker").addEventListener("click", () => {
+      picker = !picker;
+      byId("picker-bar").hidden = !picker;
+      byId("toggle-picker").textContent = picker ? "Mode: Picker" : "Mode: Normal";
+    });
+
+    byId("toggle-preview").addEventListener("click", () => {
+      preview = !preview;
+      byId("quick-preview").hidden = !preview;
+      byId("toggle-preview").textContent = preview ? "Preview: On" : "Preview: Off";
+    });
+
+    byId("preview-close").addEventListener("click", () => {
+      preview = false;
+      byId("quick-preview").hidden = true;
+      byId("toggle-preview").textContent = "Preview: Off";
+    });
+
+    byId("toggle-menu").addEventListener("click", () => {
+      menu = !menu;
+      byId("context-menu").hidden = !menu;
+      byId("toggle-menu").textContent = menu ? "Menu: On" : "Menu: Off";
+    });
+
+    byId("toggle-drag").addEventListener("click", () => {
+      drag = !drag;
+      byId("drag-ghost").hidden = !drag;
+      byId("toggle-drag").textContent = drag ? "Drag: On" : "Drag: Off";
+    });
+
+    byId("toggle-fixture").addEventListener("click", () => {
+      fixtureIdx = (fixtureIdx + 1) % fixtures.length;
+      const f = fixtures[fixtureIdx];
+      byId("toggle-fixture").textContent = "Fixture: " + f;
+      byId("empty-state").hidden = f !== "empty";
+      byId("error-banner").hidden = f !== "error";
+      byId("list-view").hidden = f === "empty" || view !== "list";
+      byId("grid-view").hidden = f === "empty" || view !== "grid";
+      byId("status-count").textContent = f === "dense-10k" ? "10,000 items (1 selected)" : f === "empty" ? "0 items" : "4 items (1 selected)";
+    });
+  </script>
+</body>
+</html>

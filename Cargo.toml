@@ -1,0 +1,37 @@
+[package]
+name = "rfiles"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[dependencies]
+async-channel = "=2.5.0"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
+futures-lite = "=2.6.1"
+gpui = { git = "https://github.com/retblast/gpui.git", branch = "meniscus" }
+gpui_platform = { git = "https://github.com/retblast/gpui.git", branch = "meniscus", features = ["wayland"] }
+image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+log = "=0.4.35"
+meniscus-client = { git = "https://github.com/retblast/meniscus.git", rev = "5b62d2ee92e046d5875ff14080b8fb268f263bbf" }
+meniscus-core = { git = "https://github.com/retblast/meniscus.git", rev = "5b62d2ee92e046d5875ff14080b8fb268f263bbf" }
+meniscus-ui = { git = "https://github.com/retblast/meniscus.git", rev = "5b62d2ee92e046d5875ff14080b8fb268f263bbf" }
+zbus = "=5.19.0"
+
+[lints.rust]
+dead_code = "forbid"
+unused_imports = "forbid"
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+collapsible_if = "deny"
+dbg_macro = "deny"
+derivable_impls = "deny"
+expect_used = "deny"
+manual_pattern_char_comparison = "deny"
+ref_patterns = "deny"
+uninlined_format_args = "deny"
+unwrap_used = "deny"
+wrong_self_convention = "deny"
