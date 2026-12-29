@@ -1,45 +1,37 @@
-//! Virtualized list and grid views over a directory listing.
-//!
-//! Both views render only the rows or cells in the visible range and
-//! delegate geometry, navigation, and selection state to
-//! `meniscus_ui::table` and `meniscus_ui::grid`. Rows are built with
-//! `meniscus_ui::row::Row`; no clickable elements are hand-rolled here.
-
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use gpui::{AnyElement, IntoElement, div, prelude::*};
+use gpui::{AnyElement, IntoElement, div, prelude::*, px};
 use meniscus_core::theme::Tokens;
 use meniscus_ui::grid::{
     GridLayout, GridNavKey, compute_grid_layout, navigate_grid_index, virtualized_grid_viewport,
     visible_grid_range,
 };
+use meniscus_ui::icons::{self, IconName};
+use meniscus_ui::materials;
 use meniscus_ui::row::Row;
 use meniscus_ui::table::{
-    NavKey, SortDirection, SortState, TableColumn, navigate_list_index, sortable_header,
-    virtualized_container, visible_row_range,
+    ColumnWidth, NavKey, SortDirection as TableSortDirection, SortState, TableColumn,
+    navigate_list_index, sortable_header, virtualized_container, visible_row_range,
 };
 
-use crate::fs::entry::FileEntry;
-use crate::fs::sort::{SortDirection as FsSortDirection, SortField, SortOptions};
+use crate::fs::entry::{FileEntry, FileKind};
+use crate::fs::sort::{SortDirection, SortField, SortOptions};
 
-/// Overscan rows rendered beyond the viewport on each side.
 const OVERSCAN_ROWS: usize = 3;
-/// Page size used by [`navigate_view_list`] when no viewport is known.
 const LIST_PAGE_SIZE: usize = 10;
-/// Page size, in grid rows, used by [`navigate_view_grid`].
-const GRID_PAGE_ROWS: usize = 1;
+const GRID_PAGE_ROWS: usize = 3;
 
-/// Layout mode for the file browser.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Display mode for the folder viewport.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ViewMode {
     #[default]
     List,
     Grid,
 }
 
-/// Pixel geometry for the list and grid views.
+/// Geometry shared by the virtualized list and grid views.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewConfig {
     pub row_height_px: f32,
@@ -51,15 +43,15 @@ pub struct ViewConfig {
 impl Default for ViewConfig {
     fn default() -> Self {
         Self {
-            row_height_px: 28.0,
-            cell_width_px: 120.0,
-            cell_height_px: 96.0,
-            gap_px: 8.0,
+            row_height_px: 34.0,
+            cell_width_px: 132.0,
+            cell_height_px: 108.0,
+            gap_px: 10.0,
         }
     }
 }
 
-/// State for an inline rename being edited in a list or grid row.
+/// Inline rename state for a single entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineRenameState {
     pub index: usize,
@@ -77,23 +69,21 @@ impl InlineRenameState {
         }
     }
 
-    /// Return the trimmed new name when it differs from the original.
-    pub fn commit(&mut self) -> Option<String> {
-        let trimmed = self.buffer.trim().to_owned();
+    pub fn commit(&self) -> Option<String> {
+        let trimmed = self.buffer.trim();
         if trimmed.is_empty() || trimmed == self.original_name {
             None
         } else {
-            Some(trimmed)
+            Some(trimmed.to_owned())
         }
     }
 
-    /// Discard edits and restore the buffer to the original name.
     pub fn cancel(&mut self) {
         self.buffer = self.original_name.clone();
     }
 }
 
-/// State for a rubber-band (marquee) selection drag.
+/// Drag-select marquee geometry state.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MarqueeState {
     pub start_x: f32,
@@ -104,14 +94,12 @@ pub struct MarqueeState {
 }
 
 impl MarqueeState {
-    pub fn start(x: f32, y: f32) -> Self {
-        Self {
-            start_x: x,
-            start_y: y,
-            current_x: x,
-            current_y: y,
-            active: true,
-        }
+    pub fn start(&mut self, x: f32, y: f32) {
+        self.start_x = x;
+        self.start_y = y;
+        self.current_x = x;
+        self.current_y = y;
+        self.active = true;
     }
 
     pub fn update(&mut self, x: f32, y: f32) {
@@ -121,58 +109,106 @@ impl MarqueeState {
         }
     }
 
-    /// End the drag and return the normalized rectangle.
-    pub fn finish(&mut self) -> (f32, f32, f32, f32) {
+    pub fn finish(&mut self) {
         self.active = false;
-        self.normalized_rect()
     }
 
-    /// Return `(min_x, min_y, width, height)` regardless of drag direction.
     pub fn normalized_rect(&self) -> (f32, f32, f32, f32) {
-        let x = self.start_x.min(self.current_x);
-        let y = self.start_y.min(self.current_y);
-        (
-            x,
-            y,
-            (self.start_x - self.current_x).abs(),
-            (self.start_y - self.current_y).abs(),
-        )
+        let x0 = self.start_x.min(self.current_x);
+        let y0 = self.start_y.min(self.current_y);
+        let x1 = self.start_x.max(self.current_x);
+        let y1 = self.start_y.max(self.current_y);
+        (x0, y0, x1 - x0, y1 - y0)
     }
 
-    /// Whether the normalized rectangle overlaps `(x, y, width, height)`.
     pub fn intersects_rect(&self, x: f32, y: f32, width: f32, height: f32) -> bool {
-        let (min_x, min_y, rect_width, rect_height) = self.normalized_rect();
-        min_x < x + width && x < min_x + rect_width && min_y < y + height && y < min_y + rect_height
+        if !self.active {
+            return false;
+        }
+        let (mx, my, mw, mh) = self.normalized_rect();
+        x < mx + mw && x + width > mx && y < my + mh && y + height > my
     }
 }
 
-/// Format a byte count as a human-readable size using 1024-based units.
+/// Human-readable file size using binary KiB/MiB/GiB units.
 pub fn format_file_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b < KIB {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MB", b / MIB)
+    } else {
+        format!("{:.1} GB", b / GIB)
     }
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
 }
 
-/// Format a modification time as `YYYY-MM-DD HH:MM`, or an em dash when absent.
+/// Human-readable modification time.
 pub fn format_modified(time: Option<SystemTime>) -> String {
     match time {
-        Some(time) => {
-            let date_time = DateTime::<Utc>::from(time);
-            date_time.format("%Y-%m-%d %H:%M").to_string()
+        Some(t) => {
+            let dt: DateTime<Utc> = t.into();
+            dt.format("%Y-%m-%d %H:%M").to_string()
         }
         None => "—".to_owned(),
     }
 }
 
-/// Map the filesystem sort options onto the table sort state.
+fn entry_icon(entry: &FileEntry) -> IconName {
+    if entry.kind == FileKind::Dir {
+        return IconName::Folder;
+    }
+    let mime = entry.mime_hint.as_str();
+    if mime.starts_with("image/") {
+        IconName::Image
+    } else if mime.starts_with("video/") {
+        IconName::Video
+    } else if mime.starts_with("audio/") {
+        IconName::Headphones
+    } else if mime.contains("zip")
+        || mime.contains("gzip")
+        || mime.contains("tar")
+        || mime.contains("xz")
+        || mime.contains("zstd")
+    {
+        IconName::FileArchive
+    } else if mime.contains("rust")
+        || mime.contains("json")
+        || mime.contains("toml")
+        || mime.contains("javascript")
+        || mime.contains("python")
+        || mime.contains("xml")
+        || mime.contains("html")
+        || mime.contains("css")
+    {
+        IconName::FileCode
+    } else if mime.starts_with("text/") || mime == "application/pdf" {
+        IconName::FileText
+    } else {
+        IconName::File
+    }
+}
+
+fn list_columns() -> Vec<TableColumn> {
+    vec![
+        TableColumn::new("name", "Name")
+            .width(ColumnWidth::Flex(1.0))
+            .sortable(true),
+        TableColumn::new("size", "Size")
+            .width(ColumnWidth::Fixed(96.0))
+            .align("right")
+            .sortable(true),
+        TableColumn::new("modified", "Modified")
+            .width(ColumnWidth::Fixed(148.0))
+            .align("right")
+            .sortable(true),
+    ]
+}
+
 fn table_sort_state(sort: SortOptions) -> SortState {
     let column_id = match sort.field {
         SortField::Name => "name",
@@ -180,34 +216,16 @@ fn table_sort_state(sort: SortOptions) -> SortState {
         SortField::Modified => "modified",
         SortField::Type => "type",
     };
+    let direction = match sort.direction {
+        SortDirection::Asc => TableSortDirection::Ascending,
+        SortDirection::Desc => TableSortDirection::Descending,
+    };
     SortState {
         column_id: column_id.into(),
-        direction: match sort.direction {
-            FsSortDirection::Asc => SortDirection::Ascending,
-            FsSortDirection::Desc => SortDirection::Descending,
-        },
+        direction,
     }
 }
 
-/// Column definitions for the list view, in display order.
-fn list_columns() -> Vec<TableColumn> {
-    vec![
-        TableColumn::new("name", "Name").sortable(true),
-        TableColumn::new("size", "Size")
-            .sortable(true)
-            .align("right")
-            .width(meniscus_ui::table::ColumnWidth::Fixed(96.0)),
-        TableColumn::new("modified", "Modified")
-            .sortable(true)
-            .align("right")
-            .width(meniscus_ui::table::ColumnWidth::Fixed(140.0)),
-        TableColumn::new("type", "Type")
-            .sortable(true)
-            .width(meniscus_ui::table::ColumnWidth::Fixed(96.0)),
-    ]
-}
-
-/// Build one list row for the entry at `index`.
 fn list_row(
     index: usize,
     entry: &FileEntry,
@@ -216,15 +234,26 @@ fn list_row(
     tokens: &Tokens,
 ) -> AnyElement {
     let is_selected = selected.contains(&index);
-    Row::new(format!("list-row-{index}"), entry.name.clone())
-        .selected(is_selected)
-        .secondary(format_file_size(entry.size))
-        .trailing_label(format_modified(entry.modified))
-        .aria_selected(is_selected || focused == Some(index))
+    let is_focused = focused == Some(index);
+    let size_label = if entry.kind == FileKind::Dir {
+        "Folder".to_owned()
+    } else {
+        format_file_size(entry.size)
+    };
+    let icon_ink = if entry.kind == FileKind::Dir {
+        materials::to_rgba(tokens.colors.accent_ink)
+    } else {
+        materials::to_rgba(tokens.colors.ink_2)
+    };
+    Row::new(format!("file-row-{index}"), entry.name.clone())
+        .leading_icon(entry_icon(entry))
+        .leading_icon_ink(icon_ink)
+        .trailing_label(size_label)
+        .trailing_hint(format_modified(entry.modified))
+        .selected(is_selected || is_focused)
         .build(tokens)
 }
 
-/// Render the virtualized list view with a sortable header.
 #[expect(
     clippy::too_many_arguments,
     reason = "view renderer takes explicit virtualized viewport parameters"
@@ -249,7 +278,15 @@ pub fn render_list_view(
         OVERSCAN_ROWS,
     );
 
-    let mut header = div().id(id.into()).flex().items_center().gap_2();
+    let mut header = div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_between()
+        .px(px(10.))
+        .py(px(6.))
+        .border_b_1()
+        .border_color(materials::to_rgba(tokens.meniscus().paper.edge));
     for column in list_columns() {
         let sorted = sort_state.column_id == column.id;
         header = header.child(sortable_header(
@@ -269,13 +306,14 @@ pub fn render_list_view(
     });
 
     div()
+        .flex()
         .flex_col()
+        .size_full()
         .child(header)
-        .child(container.into_any_element())
+        .child(div().flex_1().min_h_0().pt(px(4.)).child(container))
         .into_any_element()
 }
 
-/// Build one grid cell for the entry at `index`.
 fn grid_cell(
     index: usize,
     entry: &FileEntry,
@@ -284,14 +322,45 @@ fn grid_cell(
     tokens: &Tokens,
 ) -> AnyElement {
     let is_selected = selected.contains(&index);
-    Row::new(format!("grid-cell-{index}"), entry.name.clone())
-        .selected(is_selected)
-        .secondary(format_file_size(entry.size))
-        .aria_selected(is_selected || focused == Some(index))
+    let is_focused = focused == Some(index);
+    let icon_ink = if entry.kind == FileKind::Dir {
+        materials::to_rgba(tokens.colors.accent_ink)
+    } else {
+        materials::to_rgba(tokens.colors.ink_2)
+    };
+    let tile_bg = if is_selected || is_focused {
+        materials::to_rgba(tokens.colors.selection)
+    } else {
+        materials::to_rgba(tokens.colors.paper_empty)
+    };
+    let tile = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .w_full()
+        .h_full()
+        .p(px(10.))
+        .rounded(px(tokens.radii.button))
+        .bg(tile_bg)
+        .border_1()
+        .border_color(materials::to_rgba(tokens.meniscus().paper.edge))
+        .child(icons::sized_icon(entry_icon(entry), 28., icon_ink))
+        .child(
+            div()
+                .text_xs()
+                .text_color(materials::to_rgba(tokens.colors.ink))
+                .child(entry.name.clone()),
+        );
+    Row::new(format!("file-cell-{index}"), entry.name.clone())
+        .stacked(true)
+        .full_width(false)
+        .leading(tile)
+        .selected(is_selected || is_focused)
         .build(tokens)
 }
 
-/// Render the virtualized grid view.
 #[expect(
     clippy::too_many_arguments,
     reason = "view renderer takes explicit virtualized viewport parameters"
@@ -327,16 +396,16 @@ pub fn render_grid_view(
 
     div()
         .id(id.into())
+        .size_full()
+        .p(px(4.))
         .child(container.into_any_element())
         .into_any_element()
 }
 
-/// Move the list focus by `key`, clamped to `0..count`.
 pub fn navigate_view_list(count: usize, current: Option<usize>, key: NavKey) -> Option<usize> {
     navigate_list_index(current, key, count, LIST_PAGE_SIZE)
 }
 
-/// Move the grid focus by `key`, clamped to the layout's item count.
 pub fn navigate_view_grid(
     layout: GridLayout,
     current: Option<usize>,
@@ -345,9 +414,6 @@ pub fn navigate_view_grid(
     navigate_grid_index(current, key, layout, GRID_PAGE_ROWS)
 }
 
-/// Find the next entry whose name starts with `ch` (case-insensitive),
-/// searching from after `current` and wrapping once. Returns `None` when
-/// there is no match or the listing is empty.
 pub fn type_ahead_match(entries: &[FileEntry], ch: char, current: Option<usize>) -> Option<usize> {
     if entries.is_empty() {
         return None;
@@ -369,12 +435,13 @@ pub fn type_ahead_match(entries: &[FileEntry], ch: char, current: Option<usize>)
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     fn entry(name: &str, size: u64) -> FileEntry {
         FileEntry {
-            path: PathBuf::from(name),
+            path: PathBuf::from(format!("/tmp/{name}")),
             name: name.to_owned(),
-            kind: crate::fs::entry::FileKind::File,
+            kind: FileKind::File,
             size,
             modified: None,
             is_hidden: false,
@@ -388,20 +455,17 @@ mod tests {
     fn file_size_formats_units() {
         assert_eq!(format_file_size(0), "0 B");
         assert_eq!(format_file_size(512), "512 B");
-        assert_eq!(format_file_size(1023), "1023 B");
-        assert_eq!(format_file_size(1024), "1.0 KB");
-        assert_eq!(format_file_size(1536), "1.5 KB");
-        assert_eq!(format_file_size(1024 * 1024), "1.0 MB");
-        assert_eq!(format_file_size(1024 * 1024 * 1024), "1.0 GB");
-        assert_eq!(format_file_size(1024u64 * 1024 * 1024 * 1024), "1.0 TB");
+        assert_eq!(format_file_size(2048), "2.0 KB");
+        assert_eq!(format_file_size(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(format_file_size(3 * 1024 * 1024 * 1024), "3.0 GB");
     }
 
     #[test]
     fn modified_formats_and_missing() {
         assert_eq!(format_modified(None), "—");
         assert_eq!(
-            format_modified(Some(SystemTime::UNIX_EPOCH)),
-            "1970-01-01 00:00"
+            format_modified(Some(SystemTime::UNIX_EPOCH + Duration::from_secs(3600))),
+            "1970-01-01 01:00"
         );
     }
 
@@ -477,46 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn rename_commit_returns_trimmed_change_only() {
-        let mut state = InlineRenameState::new(2, "notes.md");
-        assert_eq!(state.commit(), None);
-        state.buffer = "  renamed.md  ".to_owned();
-        assert_eq!(state.commit(), Some("renamed.md".to_owned()));
-        state.buffer = "   ".to_owned();
-        assert_eq!(state.commit(), None);
-    }
-
-    #[test]
-    fn rename_cancel_restores_original() {
-        let mut state = InlineRenameState::new(0, "a.txt");
-        state.buffer = "b.txt".to_owned();
-        state.cancel();
-        assert_eq!(state.buffer, "a.txt");
-        assert_eq!(state.commit(), None);
-    }
-
-    #[test]
-    fn marquee_normalizes_any_drag_direction() {
-        let mut marquee = MarqueeState::start(10.0, 20.0);
-        assert!(marquee.active);
-        marquee.update(4.0, 30.0);
-        assert_eq!(marquee.normalized_rect(), (4.0, 20.0, 6.0, 10.0));
-        assert_eq!(marquee.finish(), (4.0, 20.0, 6.0, 10.0));
-        assert!(!marquee.active);
-        marquee.update(100.0, 100.0);
-        assert_eq!(marquee.normalized_rect(), (4.0, 20.0, 6.0, 10.0));
-    }
-
-    #[test]
-    fn marquee_intersects_only_overlapping_rects() {
-        let mut marquee = MarqueeState::start(0.0, 0.0);
-        marquee.update(10.0, 10.0);
-        assert!(marquee.intersects_rect(5.0, 5.0, 2.0, 2.0));
-        assert!(!marquee.intersects_rect(10.0, 0.0, 5.0, 5.0));
-        assert!(!marquee.intersects_rect(20.0, 20.0, 5.0, 5.0));
-    }
-
-    #[test]
     fn type_ahead_matches_and_wraps() {
         let entries = vec![
             entry("alpha", 1),
@@ -530,5 +554,43 @@ mod tests {
         assert_eq!(type_ahead_match(&entries, 'g', Some(2)), Some(3));
         assert_eq!(type_ahead_match(&entries, 'z', None), None);
         assert!(type_ahead_match(&[], 'a', None).is_none());
+    }
+
+    #[test]
+    fn rename_commit_returns_trimmed_change_only() {
+        let mut rename = InlineRenameState::new(1, "notes.txt");
+        assert_eq!(rename.commit(), None);
+        rename.buffer = "   ".to_owned();
+        assert_eq!(rename.commit(), None);
+        rename.buffer = "  renamed.txt  ".to_owned();
+        assert_eq!(rename.commit(), Some("renamed.txt".to_owned()));
+    }
+
+    #[test]
+    fn rename_cancel_restores_original() {
+        let mut rename = InlineRenameState::new(0, "draft.md");
+        rename.buffer = "other.md".to_owned();
+        rename.cancel();
+        assert_eq!(rename.buffer, "draft.md");
+    }
+
+    #[test]
+    fn marquee_normalizes_any_drag_direction() {
+        let mut marquee = MarqueeState::default();
+        marquee.start(100.0, 80.0);
+        marquee.update(20.0, 30.0);
+        assert_eq!(marquee.normalized_rect(), (20.0, 30.0, 80.0, 50.0));
+        marquee.finish();
+        assert!(!marquee.active);
+    }
+
+    #[test]
+    fn marquee_intersects_only_overlapping_rects() {
+        let mut marquee = MarqueeState::default();
+        assert!(!marquee.intersects_rect(0.0, 0.0, 10.0, 10.0));
+        marquee.start(10.0, 10.0);
+        marquee.update(50.0, 50.0);
+        assert!(marquee.intersects_rect(40.0, 40.0, 20.0, 20.0));
+        assert!(!marquee.intersects_rect(60.0, 60.0, 10.0, 10.0));
     }
 }

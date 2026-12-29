@@ -920,7 +920,11 @@ impl FileBrowserView {
                     button::icon_button_with_focus(
                         "nav-back",
                         "Back",
-                        icons::sized_icon(IconName::ArrowLeft, 15., inks.0),
+                        icons::sized_icon(
+                            IconName::ArrowLeft,
+                            14.,
+                            if can_back { inks.0 } else { inks.1 },
+                        ),
                         None,
                         can_back,
                         tokens,
@@ -934,7 +938,11 @@ impl FileBrowserView {
                     button::icon_button_with_focus(
                         "nav-forward",
                         "Forward",
-                        icons::sized_icon(IconName::ChevronRight, 15., inks.0),
+                        icons::sized_icon(
+                            IconName::ArrowRight,
+                            14.,
+                            if can_forward { inks.0 } else { inks.1 },
+                        ),
                         None,
                         can_forward,
                         tokens,
@@ -945,12 +953,17 @@ impl FileBrowserView {
                 .into_any_element(),
                 {
                     let d = dispatch.clone();
+                    let can_up = dir.parent().is_some();
                     button::icon_button_with_focus(
                         "nav-up",
                         "Up",
-                        icons::sized_icon(IconName::ArrowLeft, 15., inks.0),
+                        icons::sized_icon(
+                            IconName::ArrowUp,
+                            14.,
+                            if can_up { inks.0 } else { inks.1 },
+                        ),
                         None,
-                        dir.parent().is_some(),
+                        can_up,
                         tokens,
                         &h.up,
                         move |_, _, cx| d(BrowserAction::Up, cx),
@@ -959,10 +972,15 @@ impl FileBrowserView {
                 .into_any_element(),
                 {
                     let d = dispatch.clone();
+                    let view_icon = if self.view_mode == ViewMode::Grid {
+                        IconName::List
+                    } else {
+                        IconName::Grid2x2
+                    };
                     button::icon_button_with_focus(
                         "toggle-view",
                         "Toggle list or grid",
-                        icons::sized_icon(IconName::Grid2x2, 15., inks.0),
+                        icons::sized_icon(view_icon, 14., inks.0),
                         Some(self.view_mode == ViewMode::Grid),
                         true,
                         tokens,
@@ -973,10 +991,15 @@ impl FileBrowserView {
                 .into_any_element(),
                 {
                     let d = dispatch.clone();
+                    let hidden_icon = if self.show_hidden {
+                        IconName::Eye
+                    } else {
+                        IconName::EyeOff
+                    };
                     button::icon_button_with_focus(
                         "toggle-hidden",
                         "Show hidden files",
-                        icons::sized_icon(IconName::Search, 15., inks.0),
+                        icons::sized_icon(hidden_icon, 14., inks.0),
                         Some(self.show_hidden),
                         true,
                         tokens,
@@ -990,7 +1013,7 @@ impl FileBrowserView {
                     button::icon_button_with_focus(
                         "new-tab",
                         "New tab",
-                        icons::sized_icon(IconName::LayoutDashboard, 15., inks.0),
+                        icons::sized_icon(IconName::Plus, 14., inks.0),
                         None,
                         true,
                         tokens,
@@ -1011,21 +1034,54 @@ impl FileBrowserView {
             )
         };
 
-        let path_field = controls::field("rfiles-path-bar".into(), self.path_bar.editing, tokens)
-            .flex_1()
-            .flex()
-            .items_center()
-            .h(px(34.))
-            .px(px(10.))
-            .child(div().text_sm().child(self.path_bar.buffer.clone()));
+        let mut path_field =
+            controls::field("rfiles-path-bar".into(), self.path_bar.editing, tokens)
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .h(px(34.))
+                .px(px(8.))
+                .overflow_hidden();
+        if self.path_bar.editing {
+            path_field = path_field.child(div().text_sm().child(self.path_bar.buffer.clone()));
+        } else {
+            let mut accum = PathBuf::new();
+            let mut segments: Vec<(String, PathBuf)> = Vec::new();
+            for component in dir.components() {
+                accum.push(component.as_os_str());
+                let label = match component {
+                    std::path::Component::RootDir => "/".to_owned(),
+                    other => other.as_os_str().to_string_lossy().into_owned(),
+                };
+                segments.push((label, accum.clone()));
+            }
+            let last_idx = segments.len().saturating_sub(1);
+            for (idx, (label, target)) in segments.into_iter().enumerate() {
+                if idx > 0 {
+                    path_field =
+                        path_field.child(icons::sized_icon(IconName::ChevronRight, 12., inks.1));
+                }
+                let d = dispatch.clone();
+                path_field = path_field.child(
+                    meniscus_ui::row::Row::new(format!("crumb-{idx}"), label)
+                        .full_width(false)
+                        .selected(idx == last_idx)
+                        .on_click(move |_, _, cx| d(BrowserAction::NavigateTo(target.clone()), cx))
+                        .build(tokens),
+                );
+            }
+        }
 
         let header = materials::ambient_chrome(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(4.))
                 .px(px(10.))
                 .py(px(8.))
+                .border_b_1()
+                .border_color(materials::bar_edge(tokens))
                 .child(back_btn)
                 .child(forward_btn)
                 .child(up_btn)
@@ -1120,6 +1176,7 @@ impl FileBrowserView {
             .min_h_0()
             .flex()
             .flex_col()
+            .bg(materials::to_rgba(tokens.colors.paper))
             .child(div().flex_1().min_h_0().p(px(10.)).child(main_view));
 
         if let Some(error) = &self.error_message {
@@ -1203,6 +1260,9 @@ impl FileBrowserView {
             .px(px(12.))
             .py(px(6.))
             .text_xs()
+            .text_color(inks.1)
+            .border_t_1()
+            .border_color(materials::bar_edge(tokens))
             .child(format!(
                 "{} items ({} selected){}",
                 entries.len(),
