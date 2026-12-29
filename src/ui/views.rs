@@ -54,6 +54,20 @@ impl Default for ViewConfig {
     }
 }
 
+/// Number of grid columns that fit in `width_px` at the default cell size.
+pub fn grid_columns_for_width(width_px: f32) -> usize {
+    let config = ViewConfig::default();
+    compute_grid_layout(
+        width_px,
+        config.cell_width_px,
+        config.cell_height_px,
+        config.gap_px,
+        0,
+    )
+    .columns
+    .max(1)
+}
+
 /// Inline rename state for a single entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineRenameState {

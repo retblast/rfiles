@@ -184,14 +184,16 @@ pub fn clamp_scroll_offset(
     entry_count: usize,
     mode: ViewMode,
     viewport_height: f32,
+    columns: usize,
 ) -> f32 {
-    let row_height = match mode {
-        ViewMode::List => 34.0,
-        ViewMode::Grid => {
-            views::ViewConfig::default().cell_height_px + views::ViewConfig::default().gap_px
-        }
+    let (row_height, row_count) = match mode {
+        ViewMode::List => (34.0, entry_count),
+        ViewMode::Grid => (
+            views::ViewConfig::default().cell_height_px + views::ViewConfig::default().gap_px,
+            entry_count.div_ceil(columns.max(1)),
+        ),
     };
-    let content_height = entry_count as f32 * row_height;
+    let content_height = row_count as f32 * row_height;
     let max = (content_height - viewport_height.max(0.0)).max(0.0);
     offset.clamp(0.0, max)
 }
@@ -269,6 +271,7 @@ pub struct FileBrowserView {
     /// `preview.generation` so closing/respawning cannot reuse an id.
     preview_load_id: u64,
     last_view_height_px: f32,
+    last_view_width_px: f32,
     op_inbox: Arc<Mutex<Vec<engine::OpProgress>>>,
     op_spawned: bool,
     search_inbox: Arc<Mutex<Vec<SearchHit>>>,
@@ -354,6 +357,7 @@ impl FileBrowserView {
             preview_spawned_for: None,
             preview_load_id: 0,
             last_view_height_px: 160.0,
+            last_view_width_px: 200.0,
             op_inbox: Arc::new(Mutex::new(Vec::new())),
             op_spawned: false,
             search_inbox: Arc::new(Mutex::new(Vec::new())),
@@ -786,6 +790,7 @@ impl FileBrowserView {
             }
             BrowserAction::ScrollBy(delta) => {
                 let (mode, viewport) = (self.view_mode, self.last_view_height_px);
+                let columns = views::grid_columns_for_width(self.last_view_width_px);
                 let Some(tab) = self.active_tab_mut() else {
                     return false;
                 };
@@ -794,6 +799,7 @@ impl FileBrowserView {
                     tab.entries.len(),
                     mode,
                     viewport,
+                    columns,
                 );
                 let changed = next != tab.scroll_offset_px;
                 tab.scroll_offset_px = next;
@@ -1424,8 +1430,6 @@ impl FileBrowserView {
                 .gap(px(4.))
                 .px(px(10.))
                 .py(px(8.))
-                .border_b_1()
-                .border_color(materials::bar_edge(tokens))
                 .child(back_btn)
                 .child(forward_btn)
                 .child(up_btn)
@@ -1464,9 +1468,10 @@ impl FileBrowserView {
                     close_group_label: SharedString::default(),
                 });
             }
-            let strip = GroupedTabStrip::new("rfiles-tabs", "Tabs", groups, TabStyle::default())
-                .active(self.active_tab, 0)
-                .with_width(f32::from(window.viewport_size().width));
+            let strip =
+                GroupedTabStrip::new("rfiles-tabs", "Tabs", groups, TabStyle::from_tokens(tokens))
+                    .active(self.active_tab, 0)
+                    .with_width(f32::from(window.viewport_size().width));
             root = root.child(grouped_tabs(strip, tokens, window, cx));
         }
 
@@ -1490,6 +1495,8 @@ impl FileBrowserView {
         let viewport = window.viewport_size();
         let view_height = (f32::from(viewport.height) - 160.0).max(160.0);
         self.last_view_height_px = view_height;
+        let view_width = (f32::from(viewport.width) - 280.0).max(200.0);
+        self.last_view_width_px = view_width;
         let (entries, selected, focused, scroll_offset) = match self.active_tab() {
             Some(tab) => (
                 tab.entries.as_slice(),
@@ -1500,7 +1507,6 @@ impl FileBrowserView {
             None => (&[][..], &[][..], None, 0.0),
         };
 
-        let view_width = (f32::from(viewport.width) - 280.0).max(200.0);
         let make_click = |dispatch: &ActionDispatch| {
             let d = dispatch.clone();
             std::rc::Rc::new(
@@ -1569,7 +1575,6 @@ impl FileBrowserView {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(materials::to_rgba(tokens.colors.paper))
             .child(div().flex_1().min_h_0().p(px(10.)).child(main_view));
 
         if let Some(error) = &self.error_message {
@@ -1648,27 +1653,31 @@ impl FileBrowserView {
         // Status/error toasts are routed via `toast_sink` above; no
         // inline toast card is rendered here.
 
-        let status = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(12.))
-            .py(px(6.))
-            .text_xs()
-            .text_color(inks.1)
-            .border_t_1()
-            .border_color(materials::bar_edge(tokens))
-            .child(format!(
-                "{} items ({} selected){}",
-                entries.len(),
-                selected.len(),
-                if self.search_query.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · filter: {}", self.search_query)
-                }
-            ))
-            .child("Space: Quick Preview · Ctrl+L: Path · Ctrl+A: Select All");
+        let status = materials::ambient_chrome(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .px(px(12.))
+                .py(px(6.))
+                .text_xs()
+                .text_color(inks.1)
+                .child(format!(
+                    "{} items ({} selected){}",
+                    entries.len(),
+                    selected.len(),
+                    if self.search_query.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · filter: {}", self.search_query)
+                    }
+                ))
+                .child("Space: Quick Preview · Ctrl+L: Path · Ctrl+A: Select All"),
+            tokens.radii.container,
+            tokens,
+        )
+        .w_full();
 
         root.child(
             div()
@@ -1909,17 +1918,40 @@ mod tests {
     #[test]
     fn scroll_by_clamps_to_content_extent() {
         assert_eq!(
-            clamp_scroll_offset(10_000.0, 10, ViewMode::List, 160.0),
+            clamp_scroll_offset(10_000.0, 10, ViewMode::List, 160.0, 1),
             10.0 * 34.0 - 160.0
         );
-        assert_eq!(clamp_scroll_offset(-5.0, 10, ViewMode::List, 160.0), 0.0);
-        assert_eq!(clamp_scroll_offset(50.0, 2, ViewMode::List, 160.0), 0.0);
+        assert_eq!(clamp_scroll_offset(-5.0, 10, ViewMode::List, 160.0, 1), 0.0);
+        assert_eq!(clamp_scroll_offset(50.0, 2, ViewMode::List, 160.0, 1), 0.0);
         let mut view = FileBrowserView::new(Some(PathBuf::from("/tmp")));
         view.tabs[0].scroll_offset_px = 9999.0;
         view.last_view_height_px = 160.0;
         assert!(view.apply_action(BrowserAction::ScrollBy(100.0)));
         assert_eq!(view.tabs[0].scroll_offset_px, 0.0);
         assert!(!view.apply_action(BrowserAction::ScrollBy(100.0)));
+    }
+
+    #[test]
+    fn grid_scroll_by_clamps_to_row_count_not_entry_count() {
+        // 10 entries at 3 columns is 4 rows of 118 px (108 + 10 gap).
+        let row_height = 118.0;
+        assert_eq!(
+            clamp_scroll_offset(10_000.0, 10, ViewMode::Grid, 160.0, 3),
+            4.0 * row_height - 160.0
+        );
+        assert_eq!(
+            clamp_scroll_offset(10_000.0, 9, ViewMode::Grid, 160.0, 3),
+            3.0 * row_height - 160.0
+        );
+        assert_eq!(clamp_scroll_offset(-5.0, 10, ViewMode::Grid, 160.0, 3), 0.0);
+        assert_eq!(clamp_scroll_offset(50.0, 3, ViewMode::Grid, 160.0, 3), 0.0);
+        // Zero columns falls back to one column instead of dividing by zero.
+        assert_eq!(
+            clamp_scroll_offset(10_000.0, 2, ViewMode::Grid, 160.0, 0),
+            2.0 * row_height - 160.0
+        );
+        assert_eq!(views::grid_columns_for_width(0.0), 1);
+        assert!(views::grid_columns_for_width(500.0) > 1);
     }
 
     #[test]
