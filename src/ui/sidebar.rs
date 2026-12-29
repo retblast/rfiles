@@ -110,6 +110,10 @@ fn entry_row(
         .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sidebar renderer takes window and app for dispatch"
+)]
 pub fn render_sidebar(
     id: impl Into<SharedString>,
     bookmarks: &[crate::fs::bookmarks::Bookmark],
@@ -117,6 +121,8 @@ pub fn render_sidebar(
     active_dir: &Path,
     drop_hover_path: Option<&Path>,
     tokens: &Tokens,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
 ) -> AnyElement {
     render_sidebar_interactive(
         id,
@@ -125,10 +131,16 @@ pub fn render_sidebar(
         active_dir,
         drop_hover_path,
         tokens,
-        |_| {},
+        window,
+        cx,
+        |_, _, _| {},
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sidebar renderer takes window and app for dispatch"
+)]
 pub fn render_sidebar_interactive(
     id: impl Into<SharedString>,
     bookmarks: &[crate::fs::bookmarks::Bookmark],
@@ -136,8 +148,11 @@ pub fn render_sidebar_interactive(
     active_dir: &Path,
     drop_hover_path: Option<&Path>,
     tokens: &Tokens,
-    on_select: impl Fn(SidebarSelection) + Clone + 'static,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+    on_select: impl Fn(SidebarSelection, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
 ) -> AnyElement {
+    let _ = (window, cx);
     let mut column = div()
         .id(ElementId::from(id.into()))
         .flex()
@@ -150,7 +165,13 @@ pub fn render_sidebar_interactive(
         .border_color(materials::bar_edge(tokens))
         .child(section_label("PLACES", tokens));
 
+    let trash = trash_path();
     for (index, bookmark) in bookmarks.iter().enumerate() {
+        if bookmark.label.eq_ignore_ascii_case("trash")
+            || trash.as_deref() == Some(bookmark.path.as_path())
+        {
+            continue;
+        }
         let selection = selection_for_bookmark(bookmark);
         let on_select = on_select.clone();
         column = column.child(entry_row(
@@ -160,7 +181,7 @@ pub fn render_sidebar_interactive(
             active_dir == bookmark.path.as_path(),
             drop_state_for(&bookmark.path, drop_hover_path),
             tokens,
-            move |_, _, _| on_select(selection.clone()),
+            move |_, window, cx| on_select(selection.clone(), window, cx),
         ));
     }
 
@@ -173,7 +194,7 @@ pub fn render_sidebar_interactive(
             active_dir == trash.as_path(),
             drop_state_for(&trash, drop_hover_path),
             tokens,
-            move |_, _, _| on_select(SidebarSelection::Trash),
+            move |_, window, cx| on_select(SidebarSelection::Trash, window, cx),
         ));
     }
 
@@ -189,7 +210,7 @@ pub fn render_sidebar_interactive(
                 active_dir == volume.mount_point.as_path(),
                 drop_state_for(&volume.mount_point, drop_hover_path),
                 tokens,
-                move |_, _, _| on_select(selection.clone()),
+                move |_, window, cx| on_select(selection.clone(), window, cx),
             ));
         }
     }

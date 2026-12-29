@@ -1,8 +1,9 @@
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use gpui::{AnyElement, IntoElement, div, prelude::*, px};
+use gpui::{
+    AnyElement, ClickEvent, IntoElement, MouseDownEvent, ScrollDelta, Window, div, prelude::*, px,
+};
 use meniscus_core::theme::Tokens;
 use meniscus_ui::grid::{
     GridLayout, GridNavKey, compute_grid_layout, navigate_grid_index, virtualized_grid_viewport,
@@ -15,6 +16,8 @@ use meniscus_ui::table::{
     ColumnWidth, NavKey, SortDirection as TableSortDirection, SortState, TableColumn,
     navigate_list_index, sortable_header, virtualized_container, visible_row_range,
 };
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::fs::entry::{FileEntry, FileKind};
 use crate::fs::sort::{SortDirection, SortField, SortOptions};
@@ -226,12 +229,31 @@ fn table_sort_state(sort: SortOptions) -> SortState {
     }
 }
 
+/// Click handler for a list/grid row: receives the row index and the
+/// click event (inspect `click_count` for double-click).
+pub type RowClickHandler = Rc<dyn Fn(usize, &ClickEvent, &mut Window, &mut gpui::App)>;
+/// Right-click handler for a list/grid row.
+pub type RowRightHandler = Rc<dyn Fn(usize, &MouseDownEvent, &mut Window, &mut gpui::App)>;
+/// Sort handler invoked with the column's sort field.
+pub type SortHandler = Rc<dyn Fn(SortField, &mut Window, &mut gpui::App)>;
+/// Scroll handler invoked with a pixel delta (positive scrolls down).
+pub type ScrollHandler = Rc<dyn Fn(f32, &mut Window, &mut gpui::App)>;
+
+fn scroll_delta_px(delta: ScrollDelta, line_height_px: f32) -> f32 {
+    match delta {
+        ScrollDelta::Pixels(point) => -f32::from(point.y),
+        ScrollDelta::Lines(point) => -point.y * line_height_px,
+    }
+}
+
 fn list_row(
     index: usize,
     entry: &FileEntry,
     selected: &[usize],
     focused: Option<usize>,
     tokens: &Tokens,
+    on_click: &RowClickHandler,
+    on_right_click: &RowRightHandler,
 ) -> AnyElement {
     let is_selected = selected.contains(&index);
     let is_focused = focused == Some(index);
@@ -241,16 +263,20 @@ fn list_row(
         format_file_size(entry.size)
     };
     let icon_ink = if entry.kind == FileKind::Dir {
-        materials::to_rgba(tokens.colors.accent_ink)
+        materials::to_rgba(tokens.colors.accent)
     } else {
         materials::to_rgba(tokens.colors.ink_2)
     };
+    let click = on_click.clone();
+    let right = on_right_click.clone();
     Row::new(format!("file-row-{index}"), entry.name.clone())
         .leading_icon(entry_icon(entry))
         .leading_icon_ink(icon_ink)
         .trailing_label(size_label)
         .trailing_hint(format_modified(entry.modified))
         .selected(is_selected || is_focused)
+        .on_click(move |event, window, cx| click(index, event, window, cx))
+        .on_right_click(move |event, window, cx| right(index, event, window, cx))
         .build(tokens)
 }
 
@@ -267,6 +293,10 @@ pub fn render_list_view(
     scroll_offset_px: f32,
     viewport_height_px: f32,
     tokens: &Tokens,
+    on_click: RowClickHandler,
+    on_right_click: RowRightHandler,
+    on_sort: SortHandler,
+    on_scroll: ScrollHandler,
 ) -> AnyElement {
     let config = ViewConfig::default();
     let sort_state = table_sort_state(sort);
@@ -289,28 +319,48 @@ pub fn render_list_view(
         .border_color(materials::to_rgba(tokens.meniscus().paper.edge));
     for column in list_columns() {
         let sorted = sort_state.column_id == column.id;
-        header = header.child(sortable_header(
-            column.label.clone(),
-            sorted,
-            sort_state.direction,
-            || {},
-        ));
+        let field = match column.id.as_ref() {
+            "name" => SortField::Name,
+            "size" => SortField::Size,
+            "modified" => SortField::Modified,
+            _ => SortField::Type,
+        };
+        let handler = on_sort.clone();
+        let header_el = sortable_header(column.label.clone(), sorted, sort_state.direction, || {});
+        header = header.child(
+            div()
+                .id(format!("sort-{}", column.id))
+                .on_click(move |_, window, cx| handler(field, window, cx))
+                .child(header_el),
+        );
     }
 
     let entries = Arc::new(entries.to_vec());
     let selected = Arc::new(selected.to_vec());
     let tokens = Arc::new(tokens.clone());
+    let click = on_click.clone();
+    let right = on_right_click.clone();
     let container = virtualized_container(range, move |index| match entries.get(index) {
-        Some(entry) => list_row(index, entry, &selected, focused, &tokens),
+        Some(entry) => list_row(index, entry, &selected, focused, &tokens, &click, &right),
         None => div().into_any_element(),
     });
-
+    let row_height = config.row_height_px;
     div()
         .flex()
         .flex_col()
         .size_full()
         .child(header)
-        .child(div().flex_1().min_h_0().pt(px(4.)).child(container))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .pt(px(4.))
+                .on_scroll(move |event, window, cx| {
+                    let delta = scroll_delta_px(event.delta, row_height);
+                    on_scroll(delta, window, cx);
+                })
+                .child(container),
+        )
         .into_any_element()
 }
 
@@ -320,11 +370,13 @@ fn grid_cell(
     selected: &[usize],
     focused: Option<usize>,
     tokens: &Tokens,
+    on_click: &RowClickHandler,
+    on_right_click: &RowRightHandler,
 ) -> AnyElement {
     let is_selected = selected.contains(&index);
     let is_focused = focused == Some(index);
     let icon_ink = if entry.kind == FileKind::Dir {
-        materials::to_rgba(tokens.colors.accent_ink)
+        materials::to_rgba(tokens.colors.accent)
     } else {
         materials::to_rgba(tokens.colors.ink_2)
     };
@@ -333,31 +385,26 @@ fn grid_cell(
     } else {
         materials::to_rgba(tokens.colors.paper_empty)
     };
+    // Single label (the Row) and single tile surface: no duplicate
+    // name child or border inside the leading tile.
     let tile = div()
         .flex()
-        .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(6.))
         .w_full()
         .h_full()
         .p(px(10.))
         .rounded(px(tokens.radii.button))
         .bg(tile_bg)
-        .border_1()
-        .border_color(materials::to_rgba(tokens.meniscus().paper.edge))
-        .child(icons::sized_icon(entry_icon(entry), 28., icon_ink))
-        .child(
-            div()
-                .text_xs()
-                .text_color(materials::to_rgba(tokens.colors.ink))
-                .child(entry.name.clone()),
-        );
+        .child(icons::sized_icon(entry_icon(entry), 28., icon_ink));
+    let click = on_click.clone();
+    let right = on_right_click.clone();
     Row::new(format!("file-cell-{index}"), entry.name.clone())
-        .stacked(true)
         .full_width(false)
         .leading(tile)
         .selected(is_selected || is_focused)
+        .on_click(move |event, window, cx| click(index, event, window, cx))
+        .on_right_click(move |event, window, cx| right(index, event, window, cx))
         .build(tokens)
 }
 
@@ -374,6 +421,9 @@ pub fn render_grid_view(
     viewport_height_px: f32,
     scroll_offset_px: f32,
     tokens: &Tokens,
+    on_click: RowClickHandler,
+    on_right_click: RowRightHandler,
+    on_scroll: ScrollHandler,
 ) -> AnyElement {
     let config = ViewConfig::default();
     let layout = compute_grid_layout(
@@ -388,16 +438,22 @@ pub fn render_grid_view(
     let entries = Arc::new(entries.to_vec());
     let selected = Arc::new(selected.to_vec());
     let tokens = Arc::new(tokens.clone());
+    let click = on_click.clone();
+    let right = on_right_click.clone();
     let container =
         virtualized_grid_viewport(range, layout, move |index| match entries.get(index) {
-            Some(entry) => grid_cell(index, entry, &selected, focused, &tokens),
+            Some(entry) => grid_cell(index, entry, &selected, focused, &tokens, &click, &right),
             None => div().into_any_element(),
         });
-
+    let row_height = config.cell_height_px + config.gap_px;
     div()
         .id(id.into())
         .size_full()
         .p(px(4.))
+        .on_scroll(move |event, window, cx| {
+            let delta = scroll_delta_px(event.delta, row_height);
+            on_scroll(delta, window, cx);
+        })
         .child(container.into_any_element())
         .into_any_element()
 }

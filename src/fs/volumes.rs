@@ -53,7 +53,10 @@ pub fn parse_proc_mounts(content: &str) -> Vec<Volume> {
 }
 
 pub fn list_volumes() -> Result<Vec<Volume>> {
-    let content = fs::read_to_string("/proc/mounts").map_err(crate::Error::io)?;
+    let content = fs::read_to_string("/proc/mounts").map_err(|source| {
+        log::warn!("failed to read /proc/mounts: {source}");
+        crate::Error::io(source)
+    })?;
     Ok(parse_proc_mounts(&content))
 }
 
