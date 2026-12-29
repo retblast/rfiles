@@ -167,9 +167,7 @@ pub fn render_sidebar_interactive(
 
     let trash = trash_path();
     for (index, bookmark) in bookmarks.iter().enumerate() {
-        if bookmark.label.eq_ignore_ascii_case("trash")
-            || trash.as_deref() == Some(bookmark.path.as_path())
-        {
+        if trash.as_deref() == Some(bookmark.path.as_path()) {
             continue;
         }
         let selection = selection_for_bookmark(bookmark);

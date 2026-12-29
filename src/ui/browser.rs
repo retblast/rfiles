@@ -156,6 +156,7 @@ pub enum BrowserAction {
     CloseTab(usize),
     NavigateTo(PathBuf),
     ClosePreview,
+    CloseMenu,
     DismissToast,
     SelectEntry(usize),
     OpenEntry(usize),
@@ -175,6 +176,24 @@ pub fn toggle_menu_submenu(state: &mut MenuState, index: usize) {
         state.open_path = vec![index];
     }
     state.active_index = Some(index);
+}
+
+/// Clamp a scroll offset to `[0, max(0, content_height - viewport_height)]`.
+pub fn clamp_scroll_offset(
+    offset: f32,
+    entry_count: usize,
+    mode: ViewMode,
+    viewport_height: f32,
+) -> f32 {
+    let row_height = match mode {
+        ViewMode::List => 34.0,
+        ViewMode::Grid => {
+            views::ViewConfig::default().cell_height_px + views::ViewConfig::default().gap_px
+        }
+    };
+    let content_height = entry_count as f32 * row_height;
+    let max = (content_height - viewport_height.max(0.0)).max(0.0);
+    offset.clamp(0.0, max)
 }
 
 /// Resolve a menu selection path (top-level, then child) to a file action.
@@ -246,6 +265,10 @@ pub struct FileBrowserView {
     load_inbox: LoadInbox,
     preview_inbox: Arc<Mutex<Vec<(u64, preview::PreviewContent)>>>,
     preview_spawned_for: Option<u64>,
+    /// Monotonic id for preview loads; guards replies independently of
+    /// `preview.generation` so closing/respawning cannot reuse an id.
+    preview_load_id: u64,
+    last_view_height_px: f32,
     op_inbox: Arc<Mutex<Vec<engine::OpProgress>>>,
     op_spawned: bool,
     search_inbox: Arc<Mutex<Vec<SearchHit>>>,
@@ -329,6 +352,8 @@ impl FileBrowserView {
             load_inbox: Arc::new(Mutex::new(None)),
             preview_inbox: Arc::new(Mutex::new(Vec::new())),
             preview_spawned_for: None,
+            preview_load_id: 0,
+            last_view_height_px: 160.0,
             op_inbox: Arc::new(Mutex::new(Vec::new())),
             op_spawned: false,
             search_inbox: Arc::new(Mutex::new(Vec::new())),
@@ -378,12 +403,39 @@ impl FileBrowserView {
             .map_or_else(default_start_dir, |t| t.dir.clone())
     }
 
+    /// Point the watcher at the active tab's directory, recreating it
+    /// only when the directory changed. No-op when already watching it.
+    pub fn sync_active_tab_watcher(&mut self) {
+        let dir = self.current_dir();
+        if self
+            .watcher
+            .as_ref()
+            .is_some_and(|w| w.watched_dir() == dir.as_path())
+        {
+            return;
+        }
+        if let Some(prev) = self.watcher.take() {
+            prev.stop();
+        }
+        self.watcher = match DirWatcher::new(dir, Duration::from_millis(750)) {
+            Ok(watcher) => {
+                self.watcher_spawned = false;
+                Some(watcher)
+            }
+            Err(err) => {
+                log::warn!("failed to start directory watcher: {err}");
+                None
+            }
+        };
+    }
+
     pub fn new_tab(&mut self, dir: PathBuf) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let tab = BrowserTab::new(id, dir);
         self.tabs.push(tab);
         self.active_tab = self.tabs.len().saturating_sub(1);
+        self.sync_active_tab_watcher();
         self.refresh_active_tab();
     }
 
@@ -392,11 +444,15 @@ impl FileBrowserView {
             return;
         }
         self.tabs.remove(index);
-        if self.active_tab >= self.tabs.len() {
+        if index < self.active_tab {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
         let dir = self.current_dir();
         self.path_bar.sync_dir(&dir);
+        self.sync_active_tab_watcher();
+        self.refresh_active_tab();
     }
 
     pub fn navigate_to(&mut self, dir: PathBuf) {
@@ -413,22 +469,7 @@ impl FileBrowserView {
             tab.scroll_offset_px = 0.0;
         }
         self.path_bar.sync_dir(&dir);
-        if let Some(prev) = self.watcher.take() {
-            prev.stop();
-        }
-        self.watcher = match DirWatcher::new(dir.clone(), Duration::from_millis(750)) {
-            Ok(watcher) => {
-                self.watcher_spawned = false;
-                Some(watcher)
-            }
-            Err(err) => {
-                log::warn!(
-                    "failed to start directory watcher for {}: {err}",
-                    dir.display()
-                );
-                None
-            }
-        };
+        self.sync_active_tab_watcher();
         self.refresh_active_tab();
     }
 
@@ -449,6 +490,7 @@ impl FileBrowserView {
         };
         if let Some(dir) = target {
             self.path_bar.sync_dir(&dir);
+            self.sync_active_tab_watcher();
             self.refresh_active_tab();
             true
         } else {
@@ -473,6 +515,7 @@ impl FileBrowserView {
         };
         if let Some(dir) = target {
             self.path_bar.sync_dir(&dir);
+            self.sync_active_tab_watcher();
             self.refresh_active_tab();
             true
         } else {
@@ -513,6 +556,8 @@ impl FileBrowserView {
     /// Close the preview overlay and drop any pending load reply.
     pub fn close_preview(&mut self) {
         self.preview_rx = None;
+        self.preview_spawned_for = None;
+        self.preview_load_id = self.preview_load_id.saturating_add(1);
         self.preview.close();
     }
 
@@ -523,8 +568,10 @@ impl FileBrowserView {
         }
         if let Some(entry) = self.active_tab().and_then(BrowserTab::focused_entry) {
             let path = entry.path.clone();
-            let generation = self.preview.open(path.clone());
-            self.preview_rx = Some(preview::spawn_preview_load(path, generation));
+            let _ = self.preview.open(path.clone());
+            self.preview_load_id = self.preview_load_id.saturating_add(1);
+            let load_id = self.preview_load_id;
+            self.preview_rx = Some(preview::spawn_preview_load(path, load_id));
             self.preview_spawned_for = None;
         }
     }
@@ -638,6 +685,8 @@ impl FileBrowserView {
                     self.active_tab = index;
                     let dir = self.current_dir();
                     self.path_bar.sync_dir(&dir);
+                    self.sync_active_tab_watcher();
+                    self.refresh_active_tab();
                     true
                 } else {
                     false
@@ -650,6 +699,14 @@ impl FileBrowserView {
             BrowserAction::ClosePreview => {
                 if self.preview.open {
                     self.close_preview();
+                    true
+                } else {
+                    false
+                }
+            }
+            BrowserAction::CloseMenu => {
+                if self.menu_open {
+                    self.menu_open = false;
                     true
                 } else {
                     false
@@ -728,12 +785,19 @@ impl FileBrowserView {
                 }
             }
             BrowserAction::ScrollBy(delta) => {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.scroll_offset_px = (tab.scroll_offset_px + delta).max(0.0);
-                    true
-                } else {
-                    false
-                }
+                let (mode, viewport) = (self.view_mode, self.last_view_height_px);
+                let Some(tab) = self.active_tab_mut() else {
+                    return false;
+                };
+                let next = clamp_scroll_offset(
+                    tab.scroll_offset_px + delta,
+                    tab.entries.len(),
+                    mode,
+                    viewport,
+                );
+                let changed = next != tab.scroll_offset_px;
+                tab.scroll_offset_px = next;
+                changed
             }
             BrowserAction::MenuAction(menu_action) => {
                 self.menu_open = false;
@@ -1027,10 +1091,10 @@ impl FileBrowserView {
         let Some(rx) = &self.preview_rx else {
             return;
         };
-        if self.preview_spawned_for == Some(self.preview.generation) {
+        if self.preview_spawned_for == Some(self.preview_load_id) {
             return;
         }
-        self.preview_spawned_for = Some(self.preview.generation);
+        self.preview_spawned_for = Some(self.preview_load_id);
         let rx = rx.clone();
         let inbox = Arc::clone(&self.preview_inbox);
         cx.spawn(async move |cx| {
@@ -1122,8 +1186,10 @@ impl FileBrowserView {
         if !Self::take_inbox(&self.watcher_inbox).is_empty() {
             self.refresh_active_tab();
         }
-        for (generation, content) in Self::take_inbox(&self.preview_inbox) {
-            self.preview.apply(generation, content);
+        for (load_id, content) in Self::take_inbox(&self.preview_inbox) {
+            if load_id == self.preview_load_id {
+                self.preview.apply(self.preview.generation, content);
+            }
         }
         if self.focus_handles.is_none() {
             self.focus_handles = Some(BrowserFocusHandles::new(cx));
@@ -1142,12 +1208,15 @@ impl FileBrowserView {
             self.op_spawned = false;
         }
         let search_current = self.active_search_generation == Some(self.search_generation);
+        let drained = Self::take_inbox(&self.search_inbox);
         let hits: Vec<FileEntry> = if search_current {
-            Self::take_inbox(&self.search_inbox)
-                .into_iter()
-                .map(|hit| hit.entry)
-                .collect()
+            drained.into_iter().map(|hit| hit.entry).collect()
         } else {
+            // Discard stale hits instead of leaving them queued, and
+            // retire the stale search so no new drain is spawned.
+            self.active_search = None;
+            self.active_search_generation = None;
+            self.search_spawned = false;
             Vec::new()
         };
         if !hits.is_empty()
@@ -1418,6 +1487,9 @@ impl FileBrowserView {
             },
         );
 
+        let viewport = window.viewport_size();
+        let view_height = (f32::from(viewport.height) - 160.0).max(160.0);
+        self.last_view_height_px = view_height;
         let (entries, selected, focused, scroll_offset) = match self.active_tab() {
             Some(tab) => (
                 tab.entries.as_slice(),
@@ -1428,8 +1500,6 @@ impl FileBrowserView {
             None => (&[][..], &[][..], None, 0.0),
         };
 
-        let viewport = window.viewport_size();
-        let view_height = (f32::from(viewport.height) - 160.0).max(160.0);
         let view_width = (f32::from(viewport.width) - 280.0).max(200.0);
         let make_click = |dispatch: &ActionDispatch| {
             let d = dispatch.clone();
@@ -1510,6 +1580,20 @@ impl FileBrowserView {
                     .text_sm()
                     .text_color(materials::to_rgba(tokens.colors.danger))
                     .child(error.clone()),
+            );
+        }
+
+        if self.preview.open || self.menu_open {
+            let d_backdrop = Rc::clone(&dispatch);
+            main_area = main_area.child(
+                div()
+                    .id("rfiles-overlay-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_click(move |_, _, cx| {
+                        d_backdrop(BrowserAction::CloseMenu, cx);
+                        d_backdrop(BrowserAction::ClosePreview, cx);
+                    }),
             );
         }
 
@@ -1806,6 +1890,36 @@ mod tests {
         assert!(view.active_search.is_none());
         assert!(view.active_search_generation.is_none());
         assert_eq!(view.search_generation, generation + 1);
+    }
+
+    #[test]
+    fn close_tab_left_of_active_shifts_selection() {
+        let mut view = FileBrowserView::new(Some(PathBuf::from("/tmp")));
+        view.new_tab(PathBuf::from("/"));
+        view.new_tab(PathBuf::from("/var"));
+        assert_eq!(view.active_tab, 2);
+        view.close_tab(0);
+        assert_eq!(view.active_tab, 1);
+        assert_eq!(view.current_dir(), PathBuf::from("/var"));
+        view.close_tab(0);
+        assert_eq!(view.active_tab, 0);
+        assert_eq!(view.current_dir(), PathBuf::from("/var"));
+    }
+
+    #[test]
+    fn scroll_by_clamps_to_content_extent() {
+        assert_eq!(
+            clamp_scroll_offset(10_000.0, 10, ViewMode::List, 160.0),
+            10.0 * 34.0 - 160.0
+        );
+        assert_eq!(clamp_scroll_offset(-5.0, 10, ViewMode::List, 160.0), 0.0);
+        assert_eq!(clamp_scroll_offset(50.0, 2, ViewMode::List, 160.0), 0.0);
+        let mut view = FileBrowserView::new(Some(PathBuf::from("/tmp")));
+        view.tabs[0].scroll_offset_px = 9999.0;
+        view.last_view_height_px = 160.0;
+        assert!(view.apply_action(BrowserAction::ScrollBy(100.0)));
+        assert_eq!(view.tabs[0].scroll_offset_px, 0.0);
+        assert!(!view.apply_action(BrowserAction::ScrollBy(100.0)));
     }
 
     #[test]

@@ -64,6 +64,7 @@ fn snapshot(dir: &Path) -> std::io::Result<Snapshot> {
 type StopFlag = Arc<(Mutex<bool>, Condvar)>;
 
 pub struct DirWatcher {
+    dir: PathBuf,
     cancel: Arc<AtomicBool>,
     stop_flag: StopFlag,
     handle: Option<JoinHandle<()>>,
@@ -77,6 +78,7 @@ impl DirWatcher {
         let thread_cancel = Arc::clone(&cancel);
         let stop_flag: StopFlag = Arc::new((Mutex::new(false), Condvar::new()));
         let thread_stop = Arc::clone(&stop_flag);
+        let watched_dir = dir.clone();
         let builder = std::thread::Builder::new().name("rfiles-dir-watcher".to_owned());
         let handle = builder
             .spawn(move || {
@@ -126,11 +128,16 @@ impl DirWatcher {
             })
             .map_err(crate::Error::io)?;
         Ok(Self {
+            dir: watched_dir,
             cancel,
             stop_flag,
             handle: Some(handle),
             rx,
         })
+    }
+
+    pub fn watched_dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn refresh_rx(&self) -> &Receiver<()> {

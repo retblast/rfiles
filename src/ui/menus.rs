@@ -128,7 +128,7 @@ pub fn render_file_menu(
                 content = content.child(row.build(tokens));
                 if open_submenu == Some(i) {
                     for (child_index, child) in entry.children.iter().enumerate() {
-                        if child.kind == MenuItemKind::Separator {
+                        if child.kind != MenuItemKind::Action {
                             continue;
                         }
                         let callback = on_select.clone();
