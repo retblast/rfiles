@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -129,11 +128,10 @@ pub fn build_picker_bar(
             .clone()
             .unwrap_or_else(|| "Select".to_owned())
     };
-    let accept_btn = button::droplet(
+    let accept_btn = button::button(
         "picker-accept",
         accept_label.clone(),
         accept_label,
-        button::Tone::Accent,
         None,
         true,
         tokens,
@@ -151,17 +149,6 @@ pub fn build_picker_bar(
         .child(cancel_btn)
         .child(accept_btn)
         .into_any_element()
-}
-
-thread_local! {
-    /// Spec and exit slot handed from [`run_picker`] to [`PickerApp::init`].
-    ///
-    /// `run_picker` stashes one pair here before opening the window; `init`
-    /// takes it, so the app, the window-close handler, and the outcome
-    /// channel all share the exact same [`ExitSlot`] and spec. Falls back
-    /// to CLI-derived spec and a fresh slot when unset (direct launch).
-    static PENDING_PICKER: RefCell<Option<(PickerSpec, ExitSlot<PickerSelection>)>> =
-        const { RefCell::new(None) };
 }
 
 /// 1:1 File picker app wrapping [`FileBrowserView`] and resolving via [`ExitSlot`].
@@ -203,13 +190,21 @@ impl MeniscusApp for PickerApp {
     }
 
     fn init(_ctx: &mut AppContext, _window: &mut Window, _cx: &mut Context<AppHost<Self>>) -> Self {
-        let handed_off = PENDING_PICKER.with(|pending| pending.borrow_mut().take());
-        match handed_off {
-            Some((spec, slot)) => Self::new(spec, slot),
-            None => {
-                let spec = PickerSpec::from_args(&std::env::args().skip(1).collect::<Vec<_>>());
-                Self::new(spec, ExitSlot::new())
-            }
+        // Direct launch: derive the spec from CLI args with a fresh slot.
+        // `run_picker` passes the spec and slot via `open_window_with`.
+        let spec = PickerSpec::from_args(&std::env::args().skip(1).collect::<Vec<_>>());
+        Self::new(spec, ExitSlot::new())
+    }
+
+    fn init_with(
+        ctx: &mut AppContext,
+        window: &mut Window,
+        cx: &mut Context<AppHost<Self>>,
+        init: Box<dyn std::any::Any>,
+    ) -> Self {
+        match init.downcast_ref::<(PickerSpec, ExitSlot<PickerSelection>)>() {
+            Some((spec, slot)) => Self::new(spec.clone(), slot.clone()),
+            None => Self::init(ctx, window, cx),
         }
     }
 
@@ -312,15 +307,12 @@ pub fn run_picker(spec: PickerSpec) {
             })
             .detach();
 
-            // One slot and spec shared by PickerApp (via PENDING_PICKER),
+            // One slot and spec shared by PickerApp (via `open_window_with`),
             // the window-close handler below, and the outcome channel.
             let slot = ExitSlot::new();
-            PENDING_PICKER.with(|pending| {
-                *pending.borrow_mut() = Some((spec.clone(), slot.clone()));
-            });
-            let (bridge, outcome_rx) = PickerBridge::with_slot(slot);
+            let (bridge, outcome_rx) = PickerBridge::with_slot(slot.clone());
             let close_bridge = bridge.clone();
-            let task = meniscus_ui::app::open_window::<PickerApp>(cx);
+            let task = meniscus_ui::app::open_window_with::<PickerApp, _>(cx, (spec, slot));
             cx.spawn(async move |cx| {
                 if let Ok(handle) = task.await {
                     let picker_id = handle.window_id();
@@ -461,28 +453,6 @@ mod tests {
                 "file:///tmp/my%20file%231.txt".to_owned(),
             ]
         );
-    }
-
-    #[test]
-    fn pending_picker_handoff_shares_spec_and_slot() {
-        let spec = PickerSpec {
-            mode: PickerMode::SaveFile,
-            current_name: Some("handoff.md".to_owned()),
-            ..PickerSpec::default()
-        };
-        let slot = ExitSlot::new();
-        PENDING_PICKER.with(|pending| {
-            *pending.borrow_mut() = Some((spec.clone(), slot.clone()));
-        });
-        let handed = PENDING_PICKER.with(|pending| pending.borrow_mut().take());
-        assert!(handed.is_some());
-        if let Some((taken_spec, taken_slot)) = handed {
-            assert_eq!(taken_spec, spec);
-            let app = PickerApp::new(taken_spec, taken_slot);
-            assert!(app.resolve_accept(Path::new("/tmp"), &[]));
-            assert!(slot.is_resolved());
-        }
-        assert!(PENDING_PICKER.with(|pending| pending.borrow().is_none()));
     }
 
     #[test]
