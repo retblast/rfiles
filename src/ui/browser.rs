@@ -1240,8 +1240,9 @@ impl FileBrowserView {
                 app: "rfiles".into(),
                 summary: "Status".into(),
                 body: msg.clone(),
-                actions: Vec::new(),
-            };
+                ..Default::default()
+            }
+            .persistent();
             let d = Rc::clone(&dispatch);
             main_area = main_area.child(toast_card(
                 &data,
