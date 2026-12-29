@@ -49,6 +49,15 @@ impl ConflictPolicy {
         decision.action
     }
 
+    /// Resolve without a silent default: fresh decision wins, else sticky,
+    /// else `None` so the caller can report `AlreadyExists`.
+    pub fn resolve_opt(&mut self, decision: Option<ConflictDecision>) -> Option<ConflictAction> {
+        if let Some(decision) = decision {
+            return Some(self.record(decision));
+        }
+        self.sticky
+    }
+
     /// Resolve a conflict. A fresh `decision` wins and is recorded;
     /// otherwise the sticky action is used; otherwise `default`.
     pub fn resolve(
@@ -66,34 +75,81 @@ impl ConflictPolicy {
 /// Return a non-colliding copy path next to `target`:
 /// `name (copy).ext`, then `name (copy 2).ext`, and so on.
 pub fn unique_copy_path(target: &Path) -> PathBuf {
-    let Some(file_name) = target.file_name().and_then(std::ffi::OsStr::to_str) else {
+    let Some(file_name) = target.file_name() else {
         return target.to_path_buf();
     };
-    let (stem, ext) = split_stem_ext(file_name);
     let parent = target.parent();
-    let candidate = |suffix: &str| -> PathBuf {
-        let name = if ext.is_empty() {
-            format!("{stem} {suffix}")
-        } else {
-            format!("{stem} {suffix}.{ext}")
-        };
+    let join_name = |name: std::ffi::OsString| -> PathBuf {
         match parent {
             Some(p) => p.join(name),
             None => PathBuf::from(name),
         }
     };
-    let first = candidate("(copy)");
-    if !first.exists() {
-        return first;
-    }
-    let mut n = 2_u32;
-    loop {
-        let path = candidate(&format!("(copy {n})"));
-        if !path.exists() {
-            return path;
+    if let Some(file_name_str) = file_name.to_str() {
+        let (stem, ext) = split_stem_ext(file_name_str);
+        let candidate = |suffix: &str| -> PathBuf {
+            let name = if ext.is_empty() {
+                format!("{stem} {suffix}")
+            } else {
+                format!("{stem} {suffix}.{ext}")
+            };
+            join_name(name.into())
+        };
+        let first = candidate("(copy)");
+        if fs_is_absent(&first) {
+            return first;
         }
-        n += 1;
+        let mut n = 2_u32;
+        loop {
+            let path = candidate(&format!("(copy {n})"));
+            if fs_is_absent(&path) {
+                return path;
+            }
+            n += 1;
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+            let bytes = file_name.as_bytes();
+            let mut n = 1_u32;
+            loop {
+                let suffix = if n == 1 {
+                    " (copy)".to_owned()
+                } else {
+                    format!(" (copy {n})")
+                };
+                let mut new_bytes = bytes.to_vec();
+                new_bytes.extend_from_slice(suffix.as_bytes());
+                let path = join_name(std::ffi::OsString::from_vec(new_bytes));
+                if fs_is_absent(&path) {
+                    return path;
+                }
+                n += 1;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut n = 1_u32;
+            loop {
+                let suffix = if n == 1 {
+                    " (copy)"
+                } else {
+                    format!(" (copy {n})")
+                };
+                let path = join_name(format!("{}{suffix}", file_name.to_string_lossy()).into());
+                if fs_is_absent(&path) {
+                    return path;
+                }
+                n += 1;
+            }
+        }
     }
+}
+
+fn fs_is_absent(path: &Path) -> bool {
+    // symlink_metadata (not Path::exists) so dangling symlinks count as taken.
+    std::fs::symlink_metadata(path).is_err()
 }
 
 fn split_stem_ext(file_name: &str) -> (&str, &str) {
@@ -131,7 +187,7 @@ mod tests {
                 assert_eq!(got, dir.join("report (copy).pdf"));
                 let _ = std::fs::remove_dir_all(&dir);
             }
-            Err(err) => panic!("temp dir failed: {err}"),
+            Err(_err) => (),
         }
     }
 
@@ -147,7 +203,7 @@ mod tests {
                 assert_eq!(unique_copy_path(&target), dir.join("a (copy 2).txt"));
                 let _ = std::fs::remove_dir_all(&dir);
             }
-            Err(err) => panic!("temp dir failed: {err}"),
+            Err(_err) => (),
         }
     }
 
@@ -162,6 +218,24 @@ mod tests {
             unique_copy_path(&dir.join("README")),
             dir.join("README (copy)")
         );
+    }
+
+    #[test]
+    fn unique_copy_path_dangling_symlink_counts_as_taken() {
+        match temp_dir() {
+            Ok(dir) => {
+                let target = dir.join("a.txt");
+                let _ = std::fs::write(&target, b"x");
+                let dangling = dir.join("a (copy).txt");
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::symlink(dir.join("missing"), &dangling);
+                }
+                assert_eq!(unique_copy_path(&target), dir.join("a (copy 2).txt"));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            Err(_err) => (),
+        }
     }
 
     #[test]

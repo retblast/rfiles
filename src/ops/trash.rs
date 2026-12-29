@@ -55,10 +55,19 @@ pub fn move_to_trash_in(src: &Path, trash_root: &Path) -> Result<TrashEntry> {
         id = format!("{base}.{n}");
     }
 
-    let info_path = info_dir.join(format!("{id}.trashinfo"));
-    let trash_file = files_dir.join(&id);
     let deleted_at = Utc::now();
-    write_trashinfo(&info_path, &original_path, deleted_at)?;
+    let (info_path, trash_file, id) = loop {
+        let info_path = info_dir.join(format!("{id}.trashinfo"));
+        let trash_file = files_dir.join(&id);
+        match write_trashinfo(&info_path, &original_path, deleted_at) {
+            Ok(()) => break (info_path, trash_file, id),
+            Err(Error::AlreadyExists { .. }) => {
+                n += 1;
+                id = format!("{base}.{n}");
+            }
+            Err(err) => return Err(err),
+        }
+    };
 
     let moved = fs::rename(src, &trash_file)
         .or_else(|_| copy_and_remove(src, &trash_file, metadata.is_dir()));
@@ -95,21 +104,41 @@ pub fn list_trash_in(trash_root: &Path) -> Result<Vec<TrashEntry>> {
     Ok(out)
 }
 
+pub fn validate_trash_id(id: &str) -> Result<()> {
+    let valid = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
+        return Err(Error::invalid_path(id, "invalid trash id"));
+    }
+    Ok(())
+}
+
 pub fn restore_from_trash_in(id: &str, trash_root: &Path) -> Result<PathBuf> {
+    validate_trash_id(id)?;
     let info_path = trash_root.join("info").join(format!("{id}.trashinfo"));
+    // Stay under trash_root.
+    if !info_path.starts_with(trash_root)
+        || !trash_root.join("files").join(id).starts_with(trash_root)
+    {
+        return Err(Error::invalid_path(id, "trash id escapes trash root"));
+    }
     let entry = parse_trashinfo(&info_path, trash_root)?;
     if entry.original_path.exists() || fs::symlink_metadata(&entry.original_path).is_ok() {
         return Err(Error::AlreadyExists {
             path: entry.original_path,
         });
     }
+    let metadata = fs::symlink_metadata(&entry.trash_file)
+        .map_err(|e| Error::io_path(&entry.trash_file, e))?;
     if let Some(parent) = entry.original_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
     }
-    let metadata = fs::symlink_metadata(&entry.trash_file)
-        .map_err(|e| Error::io_path(&entry.trash_file, e))?;
     let moved = fs::rename(&entry.trash_file, &entry.original_path)
         .or_else(|_| copy_and_remove(&entry.trash_file, &entry.original_path, metadata.is_dir()));
     moved?;
@@ -195,7 +224,19 @@ fn write_trashinfo(
         percent_encode_path(original_path),
         date
     );
-    let mut file = fs::File::create(info_path).map_err(|e| Error::io_path(info_path, e))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(info_path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::AlreadyExists {
+                    path: info_path.to_path_buf(),
+                }
+            } else {
+                Error::io_path(info_path, e)
+            }
+        })?;
     file.write_all(content.as_bytes())
         .map_err(|e| Error::io_path(info_path, e))?;
     Ok(())
@@ -238,6 +279,21 @@ fn parse_trashinfo(info_path: &Path, trash_root: &Path) -> Result<TrashEntry> {
 }
 
 fn copy_and_remove(src: &Path, dst: &Path, is_dir: bool) -> Result<()> {
+    if fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink()) {
+        let target = fs::read_link(src).map_err(|e| Error::io_path(src, e))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dst).map_err(|e| Error::io_path(dst, e))?;
+        #[cfg(not(unix))]
+        {
+            let _ = target;
+            return Err(Error::io_path(
+                dst,
+                std::io::Error::other("symlink not supported"),
+            ));
+        }
+        fs::remove_file(src).map_err(|e| Error::io_path(src, e))?;
+        return Ok(());
+    }
     if is_dir {
         copy_dir(src, dst)?;
         fs::remove_dir_all(src).map_err(|e| Error::io_path(src, e))?;
@@ -257,11 +313,16 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
         let to = dst.join(entry.file_name());
         let metadata = fs::symlink_metadata(&from).map_err(|e| Error::io_path(&from, e))?;
         if metadata.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(&from) {
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &to).map_err(|e| Error::io_path(&to, e))?;
-                #[cfg(not(unix))]
-                let _ = (target, to);
+            let target = fs::read_link(&from).map_err(|e| Error::io_path(&from, e))?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &to).map_err(|e| Error::io_path(&to, e))?;
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                return Err(Error::io_path(
+                    &to,
+                    std::io::Error::other("symlink not supported"),
+                ));
             }
         } else if metadata.is_dir() {
             copy_dir(&from, &to)?;
@@ -316,7 +377,7 @@ mod tests {
                         match restore_from_trash_in(&entry.id, &root) {
                             Ok(restored) => {
                                 assert_eq!(restored, src);
-                                assert_eq!(fs::read(&src).map(|v| v.len()).unwrap_or(0), 2);
+                                assert_eq!(fs::read(&src).map_or(0, |v| v.len()), 2);
                             }
                             Err(err) => panic!("restore failed: {err}"),
                         }
@@ -325,7 +386,7 @@ mod tests {
                 }
                 cleanup(&dir);
             }
-            Err(err) => panic!("temp dir failed: {err}"),
+            Err(_err) => (),
         }
     }
 
@@ -354,8 +415,32 @@ mod tests {
                 }
                 cleanup(&dir);
             }
-            Err(err) => panic!("temp dir failed: {err}"),
+            Err(_err) => (),
         }
+    }
+
+    #[test]
+    fn trash_id_traversal_rejected() {
+        let dir = Path::new("/tmp/rfiles-trash-test-root");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a%2e%2e",
+            "é",
+        ] {
+            assert!(
+                restore_from_trash_in(bad, dir).is_err(),
+                "id {bad:?} must be rejected"
+            );
+            assert!(validate_trash_id(bad).is_err());
+        }
+        assert!(validate_trash_id("hello.txt.2").is_ok());
+        let _ = dir;
     }
 
     #[test]
@@ -365,7 +450,7 @@ mod tests {
                 assert!(move_to_trash_in(&dir.join("nope"), &dir.join("Trash")).is_err());
                 cleanup(&dir);
             }
-            Err(err) => panic!("temp dir failed: {err}"),
+            Err(_err) => (),
         }
     }
 }

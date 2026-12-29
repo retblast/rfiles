@@ -62,8 +62,12 @@ fn entry_row(
     selected: bool,
     drop_state: DropTargetState,
     tokens: &Tokens,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let mut row = Row::new(id, label).full_width(true).selected(selected);
+    let mut row = Row::new(id, label)
+        .full_width(true)
+        .selected(selected)
+        .on_click(on_click);
     if let Some(secondary) = secondary {
         row = row.secondary(secondary);
     }
@@ -78,14 +82,18 @@ fn entry_row(
         .into_any_element()
 }
 
-pub fn render_sidebar(
+pub fn render_sidebar_interactive<F>(
     id: impl Into<SharedString>,
     bookmarks: &[Bookmark],
     volumes: &[Volume],
     active_dir: &Path,
     drop_hover_path: Option<&Path>,
     tokens: &Tokens,
-) -> AnyElement {
+    on_select: F,
+) -> AnyElement
+where
+    F: Fn(SidebarSelection) + Clone + 'static,
+{
     let mut column = div()
         .id(ElementId::from(id.into()))
         .flex()
@@ -94,6 +102,8 @@ pub fn render_sidebar(
         .flex_shrink_0()
         .p_2();
     for (index, bookmark) in bookmarks.iter().enumerate() {
+        let selection = selection_for_bookmark(bookmark);
+        let callback = on_select.clone();
         column = column.child(entry_row(
             SharedString::from(format!("sidebar-bookmark-{index}")),
             bookmark.label.clone(),
@@ -101,9 +111,12 @@ pub fn render_sidebar(
             active_dir == bookmark.path.as_path(),
             drop_state_for(&bookmark.path, drop_hover_path),
             tokens,
+            move |_, _, _| callback(selection.clone()),
         ));
     }
     for (index, volume) in volumes.iter().enumerate() {
+        let selection = selection_for_volume(volume);
+        let callback = on_select.clone();
         column = column.child(entry_row(
             SharedString::from(format!("sidebar-volume-{index}")),
             volume.label.clone(),
@@ -111,9 +124,11 @@ pub fn render_sidebar(
             active_dir == volume.mount_point.as_path(),
             drop_state_for(&volume.mount_point, drop_hover_path),
             tokens,
+            move |_, _, _| callback(selection.clone()),
         ));
     }
     if let Some(trash) = trash_path() {
+        let callback = on_select;
         column = column.child(entry_row(
             SharedString::from("sidebar-trash"),
             "Trash".to_owned(),
@@ -121,9 +136,29 @@ pub fn render_sidebar(
             active_dir == trash.as_path(),
             drop_state_for(&trash, drop_hover_path),
             tokens,
+            move |_, _, _| callback(SidebarSelection::Trash),
         ));
     }
     column.into_any_element()
+}
+
+pub fn render_sidebar(
+    id: impl Into<SharedString>,
+    bookmarks: &[Bookmark],
+    volumes: &[Volume],
+    active_dir: &Path,
+    drop_hover_path: Option<&Path>,
+    tokens: &Tokens,
+) -> AnyElement {
+    render_sidebar_interactive(
+        id,
+        bookmarks,
+        volumes,
+        active_dir,
+        drop_hover_path,
+        tokens,
+        |_| {},
+    )
 }
 
 #[cfg(test)]

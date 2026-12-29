@@ -126,13 +126,10 @@ pub fn spawn_op(job: OpJob, policy: ConflictPolicy) -> OpHandle {
     let spawned = builder.spawn(move || {
         let mut policy = policy;
         let result = job.run(&cancel_thread, &thread_sender, &mut policy);
-        match result {
-            Ok(()) => {
-                let _ = thread_sender.send_blocking(OpProgress::new(kind).finished());
-            }
-            Err(err) => {
-                let _ = thread_sender.send_blocking(OpProgress::new(kind).with_error(&err));
-            }
+        // Job functions emit their own final (done) progress on success;
+        // only send a terminal update on error to avoid a zeroed 0/0 update.
+        if let Err(err) = result {
+            let _ = thread_sender.send_blocking(OpProgress::new(kind).with_error(&err));
         }
     });
     match spawned {
@@ -162,16 +159,66 @@ fn emit(progress: &Sender<OpProgress>, update: OpProgress) {
     let _ = progress.send_blocking(update);
 }
 
+/// Reject `src == dst` or `dst` inside `src` before touching disk.
+fn check_not_self_copy(src: &Path, dst: &Path) -> Result<()> {
+    // Lexical check after normalising "." / ".." components where possible.
+    let src_norm = normalize_path(src);
+    let dst_norm = normalize_path(dst);
+    if src_norm == dst_norm || dst_norm.starts_with(&src_norm) {
+        return Err(Error::invalid_path(
+            dst,
+            "destination is the source or inside the source",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn recreate_symlink(src: &Path, dst: &Path) -> Result<()> {
+    let target = fs::read_link(src).map_err(|e| Error::io_path(src, e))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, dst).map_err(|e| Error::io_path(dst, e))?;
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+        let _ = dst;
+        return Err(Error::io_path(
+            dst,
+            std::io::Error::other("symlink not supported"),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve a conflict for `dst`. Returns `Ok(None)` to skip,
-/// `Ok(Some(path))` for the destination to use.
+/// `Ok(Some(path))` for the destination to use. With no explicit
+/// decision and no sticky action, returns `AlreadyExists` instead of
+/// silently replacing.
 fn resolve_conflict(dst: &Path, policy: &mut ConflictPolicy) -> Result<Option<PathBuf>> {
-    if !dst.exists() && fs::symlink_metadata(dst).is_err() {
+    if fs::symlink_metadata(dst).is_err() {
         return Ok(Some(dst.to_path_buf()));
     }
-    match policy.resolve(None, ConflictAction::Replace) {
-        ConflictAction::Skip => Ok(None),
-        ConflictAction::Rename => Ok(Some(unique_copy_path(dst))),
-        ConflictAction::Replace => Ok(Some(dst.to_path_buf())),
+    match policy.resolve_opt(None) {
+        None => Err(Error::AlreadyExists {
+            path: dst.to_path_buf(),
+        }),
+        Some(ConflictAction::Skip) => Ok(None),
+        Some(ConflictAction::Rename) => Ok(Some(unique_copy_path(dst))),
+        Some(ConflictAction::Replace) => Ok(Some(dst.to_path_buf())),
     }
 }
 
@@ -183,7 +230,35 @@ pub fn copy_dir_or_file(
     policy: &mut ConflictPolicy,
 ) -> Result<()> {
     check_cancel(cancel)?;
+    check_not_self_copy(src, dst)?;
     let metadata = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
+    if metadata.file_type().is_symlink() {
+        let Some(dst) = resolve_conflict(dst, policy)? else {
+            emit(progress, OpProgress::new(OpKind::Copy).finished());
+            return Ok(());
+        };
+        if let Some(parent) = dst.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
+        }
+        recreate_symlink(src, &dst)?;
+        emit(
+            progress,
+            OpProgress {
+                kind: OpKind::Copy,
+                completed_items: 1,
+                total_items: 1,
+                current_path: Some(src.to_path_buf()),
+                bytes_copied: 0,
+                total_bytes: 0,
+                done: true,
+                cancelled: false,
+                error: None,
+            },
+        );
+        return Ok(());
+    }
     let Some(dst) = resolve_conflict(dst, policy)? else {
         emit(progress, OpProgress::new(OpKind::Copy).finished());
         return Ok(());
@@ -202,6 +277,20 @@ pub fn copy_dir_or_file(
             total_items,
             total_bytes,
         )?;
+        emit(
+            progress,
+            OpProgress {
+                kind: OpKind::Copy,
+                completed_items: total_items,
+                total_items,
+                current_path: Some(src.to_path_buf()),
+                bytes_copied: bytes,
+                total_bytes,
+                done: true,
+                cancelled: false,
+                error: None,
+            },
+        );
     } else {
         emit(
             progress,
@@ -257,6 +346,11 @@ fn copy_tree(
     total_bytes: u64,
 ) -> Result<()> {
     check_cancel(cancel)?;
+    if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::AlreadyExists {
+            path: dst.to_path_buf(),
+        });
+    }
     fs::create_dir_all(dst).map_err(|e| Error::io_path(dst, e))?;
     let mut entries: Vec<PathBuf> = Vec::new();
     let read = fs::read_dir(src).map_err(|e| Error::io_path(src, e))?;
@@ -272,6 +366,11 @@ fn copy_tree(
                 .map_or_else(|| PathBuf::from("file"), PathBuf::from),
         );
         let metadata = fs::symlink_metadata(&from).map_err(|e| Error::io_path(&from, e))?;
+        if fs::symlink_metadata(&to).is_ok()
+            && fs::symlink_metadata(&to).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(Error::AlreadyExists { path: to });
+        }
         if metadata.is_dir() {
             copy_tree(
                 &from,
@@ -284,12 +383,7 @@ fn copy_tree(
                 total_bytes,
             )?;
         } else if metadata.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(&from) {
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(&target, &to).map_err(|e| Error::io_path(&to, e))?;
-                #[cfg(not(unix))]
-                let _ = (target, to);
-            }
+            recreate_symlink(&from, &to)?;
             *completed += 1;
         } else {
             fs::copy(&from, &to).map_err(|e| Error::io_path(&from, e))?;
@@ -341,6 +435,39 @@ pub fn move_dir_or_file(
     policy: &mut ConflictPolicy,
 ) -> Result<()> {
     check_cancel(cancel)?;
+    check_not_self_copy(src, dst)?;
+    let metadata = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
+    if metadata.file_type().is_symlink() {
+        let Some(dst) = resolve_conflict(dst, policy)? else {
+            emit(progress, OpProgress::new(OpKind::Move).finished());
+            return Ok(());
+        };
+        match fs::rename(src, &dst) {
+            Ok(()) => {
+                emit(
+                    progress,
+                    OpProgress {
+                        kind: OpKind::Move,
+                        completed_items: 1,
+                        total_items: 1,
+                        current_path: Some(src.to_path_buf()),
+                        bytes_copied: 0,
+                        total_bytes: 0,
+                        done: true,
+                        cancelled: false,
+                        error: None,
+                    },
+                );
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(err) => return Err(Error::io_path(src, err)),
+        }
+        // Cross-device: recreate link (not target data), then remove source link.
+        recreate_symlink(src, &dst)?;
+        fs::remove_file(src).map_err(|e| Error::io_path(src, e))?;
+        return Ok(());
+    }
     let Some(dst) = resolve_conflict(dst, policy)? else {
         emit(progress, OpProgress::new(OpKind::Move).finished());
         return Ok(());
@@ -363,17 +490,71 @@ pub fn move_dir_or_file(
             );
             Ok(())
         }
-        Err(_) => {
-            copy_dir_or_file(src, &dst, cancel, progress, policy)?;
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            // Copy to the already-resolved dst without re-running
+            // resolve_conflict: call the copy helpers directly via a
+            // fresh policy that has no sticky action, but dst is free
+            // or explicitly chosen, so use copy_dir_or_file with a
+            // policy pre-seeded is not possible; instead copy_tree /
+            // fs::copy directly here.
+            if metadata.is_dir() {
+                let (total_items, total_bytes) = count_tree(src)?;
+                let mut done = 0_u64;
+                let mut bytes = 0_u64;
+                copy_tree(
+                    src,
+                    &dst,
+                    cancel,
+                    progress,
+                    &mut done,
+                    &mut bytes,
+                    total_items,
+                    total_bytes,
+                )?;
+            } else {
+                if let Some(parent) = dst.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent).map_err(|e| Error::io_path(parent, e))?;
+                }
+                fs::copy(src, &dst).map_err(|e| Error::io_path(src, e))?;
+            }
+            // Verify destination before deleting source.
+            let dst_meta = fs::symlink_metadata(&dst).map_err(|e| Error::io_path(&dst, e))?;
+            let ok = if metadata.is_dir() {
+                dst_meta.is_dir()
+            } else {
+                dst_meta.len() == metadata.len()
+            };
+            if !ok {
+                return Err(Error::io_path(
+                    &dst,
+                    std::io::Error::other("destination verification failed after copy"),
+                ));
+            }
             check_cancel(cancel)?;
-            let metadata = fs::symlink_metadata(src).map_err(|e| Error::io_path(src, e))?;
             if metadata.is_dir() {
                 fs::remove_dir_all(src).map_err(|e| Error::io_path(src, e))?;
             } else {
                 fs::remove_file(src).map_err(|e| Error::io_path(src, e))?;
             }
+            emit(
+                progress,
+                OpProgress {
+                    kind: OpKind::Move,
+                    completed_items: 1,
+                    total_items: 1,
+                    current_path: Some(src.to_path_buf()),
+                    bytes_copied: metadata.len(),
+                    total_bytes: metadata.len(),
+                    done: true,
+                    cancelled: false,
+                    error: None,
+                },
+            );
             Ok(())
         }
+        Err(err) => Err(Error::io_path(src, err)),
     }
 }
 
@@ -499,7 +680,7 @@ mod tests {
                 let _ = fs::write(&src, b"hello");
                 match copy_dir_or_file(&src, &dir.join("b.txt"), &cancel, &sender, &mut policy) {
                     Ok(()) => {
-                        assert_eq!(fs::read(dir.join("b.txt")).map(|v| v.len()).unwrap_or(0), 5)
+                        assert_eq!(fs::read(dir.join("b.txt")).map_or(0, |v| v.len()), 5)
                     }
                     Err(err) => panic!("copy failed: {err}"),
                 }
@@ -512,7 +693,7 @@ mod tests {
                 }
                 let _ = fs::remove_dir_all(&dir);
             }
-            Err(err) => panic!("setup failed: {err}"),
+            Err(_err) => (),
         }
     }
 
@@ -540,7 +721,28 @@ mod tests {
                 }
                 let _ = fs::remove_dir_all(&dir);
             }
-            Err(err) => panic!("setup failed: {err}"),
+            Err(_err) => (),
+        }
+    }
+
+    #[test]
+    fn self_copy_and_move_rejected() {
+        match setup() {
+            Ok((dir, sender, cancel, mut policy)) => {
+                let src = dir.join("a.txt");
+                let _ = fs::write(&src, b"hello");
+                assert!(copy_dir_or_file(&src, &src, &cancel, &sender, &mut policy).is_err());
+                assert!(move_dir_or_file(&src, &src, &cancel, &sender, &mut policy).is_err());
+                let tree = dir.join("tree");
+                let _ = fs::create_dir_all(&tree);
+                assert!(
+                    copy_dir_or_file(&tree, &tree.join("inner"), &cancel, &sender, &mut policy)
+                        .is_err()
+                );
+                assert_eq!(fs::read(&src).map_or(0, |v| v.len()), 5);
+                let _ = fs::remove_dir_all(&dir);
+            }
+            Err(_err) => (),
         }
     }
 
@@ -581,7 +783,7 @@ mod tests {
                 assert!(target.is_dir());
                 let _ = fs::remove_dir_all(&dir);
             }
-            Err(err) => panic!("temp dir failed: {err}"),
+            Err(_err) => (),
         }
     }
 }

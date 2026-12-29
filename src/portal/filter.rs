@@ -142,8 +142,14 @@ pub fn parse_portal_filters(input: &[(String, Vec<(u32, String)>)]) -> Result<Ve
     }
     let mut filters = Vec::with_capacity(input.len());
     for (name, raw) in input {
+        if name.trim().is_empty() {
+            continue;
+        }
         let mut patterns = Vec::new();
         for (kind, value) in raw {
+            if value.trim().is_empty() {
+                continue;
+            }
             let pattern = match kind {
                 0 => FilterPattern::Glob(value.clone()),
                 1 => FilterPattern::Mime(value.clone()),
@@ -151,10 +157,16 @@ pub fn parse_portal_filters(input: &[(String, Vec<(u32, String)>)]) -> Result<Ve
             };
             patterns.push(pattern);
         }
+        if patterns.is_empty() {
+            continue;
+        }
         filters.push(FileFilter {
             name: name.clone(),
             patterns,
         });
+    }
+    if filters.is_empty() {
+        return Ok(vec![FileFilter::all_files()]);
     }
     Ok(filters)
 }
@@ -203,10 +215,38 @@ mod tests {
 
     #[test]
     fn parse_portal_filters_empty_is_all_files() {
-        match parse_portal_filters(&[]) {
-            Ok(parsed) => assert_eq!(parsed, vec![FileFilter::all_files()]),
-            Err(_) => panic!("empty filters must parse"),
+        if let Ok(parsed) = parse_portal_filters(&[]) {
+            assert_eq!(parsed, vec![FileFilter::all_files()]);
+        } else {
+            panic!("empty filters must parse");
         }
+    }
+
+    #[test]
+    fn parse_portal_filters_skips_malformed_patterns_and_filters() {
+        let input = vec![
+            (
+                "Good".to_owned(),
+                vec![
+                    (0, "*.txt".to_owned()),
+                    (9, "x".to_owned()),
+                    (0, "  ".to_owned()),
+                ],
+            ),
+            ("Bad".to_owned(), vec![(9, "x".to_owned())]),
+            (" ".to_owned(), vec![(0, "*.rs".to_owned())]),
+            ("Images".to_owned(), vec![(1, "image/*".to_owned())]),
+        ];
+        let Ok(parsed) = parse_portal_filters(&input) else {
+            panic!("malformed filters must not fail the whole list");
+        };
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "Good");
+        assert_eq!(
+            parsed[0].patterns,
+            vec![FilterPattern::Glob("*.txt".to_owned())]
+        );
+        assert_eq!(parsed[1].name, "Images");
     }
 
     #[test]
@@ -219,12 +259,11 @@ mod tests {
                 (9, "x".to_owned()),
             ],
         )];
-        match parse_portal_filters(&input) {
-            Ok(parsed) => {
-                assert_eq!(parsed.len(), 1);
-                assert_eq!(parsed[0].patterns.len(), 2);
-            }
-            Err(_) => panic!("portal filters must parse"),
+        if let Ok(parsed) = parse_portal_filters(&input) {
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].patterns.len(), 2);
+        } else {
+            panic!("portal filters must parse");
         }
     }
 }

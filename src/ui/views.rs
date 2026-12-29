@@ -59,6 +59,93 @@ impl Default for ViewConfig {
     }
 }
 
+/// State for an inline rename being edited in a list or grid row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineRenameState {
+    pub index: usize,
+    pub buffer: String,
+    pub original_name: String,
+}
+
+impl InlineRenameState {
+    pub fn new(index: usize, original_name: impl Into<String>) -> Self {
+        let original_name = original_name.into();
+        Self {
+            index,
+            buffer: original_name.clone(),
+            original_name,
+        }
+    }
+
+    /// Return the trimmed new name when it differs from the original.
+    pub fn commit(&mut self) -> Option<String> {
+        let trimmed = self.buffer.trim().to_owned();
+        if trimmed.is_empty() || trimmed == self.original_name {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    /// Discard edits and restore the buffer to the original name.
+    pub fn cancel(&mut self) {
+        self.buffer = self.original_name.clone();
+    }
+}
+
+/// State for a rubber-band (marquee) selection drag.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MarqueeState {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub current_x: f32,
+    pub current_y: f32,
+    pub active: bool,
+}
+
+impl MarqueeState {
+    pub fn start(x: f32, y: f32) -> Self {
+        Self {
+            start_x: x,
+            start_y: y,
+            current_x: x,
+            current_y: y,
+            active: true,
+        }
+    }
+
+    pub fn update(&mut self, x: f32, y: f32) {
+        if self.active {
+            self.current_x = x;
+            self.current_y = y;
+        }
+    }
+
+    /// End the drag and return the normalized rectangle.
+    pub fn finish(&mut self) -> (f32, f32, f32, f32) {
+        self.active = false;
+        self.normalized_rect()
+    }
+
+    /// Return `(min_x, min_y, width, height)` regardless of drag direction.
+    pub fn normalized_rect(&self) -> (f32, f32, f32, f32) {
+        let x = self.start_x.min(self.current_x);
+        let y = self.start_y.min(self.current_y);
+        (
+            x,
+            y,
+            (self.start_x - self.current_x).abs(),
+            (self.start_y - self.current_y).abs(),
+        )
+    }
+
+    /// Whether the normalized rectangle overlaps `(x, y, width, height)`.
+    pub fn intersects_rect(&self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        let (min_x, min_y, rect_width, rect_height) = self.normalized_rect();
+        min_x < x + width && x < min_x + rect_width && min_y < y + height && y < min_y + rect_height
+    }
+}
+
 /// Format a byte count as a human-readable size using 1024-based units.
 pub fn format_file_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -387,6 +474,46 @@ mod tests {
             navigate_view_grid(layout, Some(8), GridNavKey::Right),
             Some(8)
         );
+    }
+
+    #[test]
+    fn rename_commit_returns_trimmed_change_only() {
+        let mut state = InlineRenameState::new(2, "notes.md");
+        assert_eq!(state.commit(), None);
+        state.buffer = "  renamed.md  ".to_owned();
+        assert_eq!(state.commit(), Some("renamed.md".to_owned()));
+        state.buffer = "   ".to_owned();
+        assert_eq!(state.commit(), None);
+    }
+
+    #[test]
+    fn rename_cancel_restores_original() {
+        let mut state = InlineRenameState::new(0, "a.txt");
+        state.buffer = "b.txt".to_owned();
+        state.cancel();
+        assert_eq!(state.buffer, "a.txt");
+        assert_eq!(state.commit(), None);
+    }
+
+    #[test]
+    fn marquee_normalizes_any_drag_direction() {
+        let mut marquee = MarqueeState::start(10.0, 20.0);
+        assert!(marquee.active);
+        marquee.update(4.0, 30.0);
+        assert_eq!(marquee.normalized_rect(), (4.0, 20.0, 6.0, 10.0));
+        assert_eq!(marquee.finish(), (4.0, 20.0, 6.0, 10.0));
+        assert!(!marquee.active);
+        marquee.update(100.0, 100.0);
+        assert_eq!(marquee.normalized_rect(), (4.0, 20.0, 6.0, 10.0));
+    }
+
+    #[test]
+    fn marquee_intersects_only_overlapping_rects() {
+        let mut marquee = MarqueeState::start(0.0, 0.0);
+        marquee.update(10.0, 10.0);
+        assert!(marquee.intersects_rect(5.0, 5.0, 2.0, 2.0));
+        assert!(!marquee.intersects_rect(10.0, 0.0, 5.0, 5.0));
+        assert!(!marquee.intersects_rect(20.0, 20.0, 5.0, 5.0));
     }
 
     #[test]

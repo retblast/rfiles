@@ -5,6 +5,7 @@
 //! count and total decoded bytes.
 
 use crate::{Error, Result};
+use gpui::{ImageFrame, RenderImage};
 use image::{GenericImageView, ImageReader, imageops::FilterType};
 use log::warn;
 use std::collections::VecDeque;
@@ -55,6 +56,27 @@ impl ThumbData {
     /// Decoded payload size in bytes.
     pub fn byte_len(&self) -> usize {
         self.rgba.len()
+    }
+
+    /// Convert RGBA8 pixels to a GPUI render image.
+    ///
+    /// `RenderImage` frames use BGRA8 order, so each pixel's red and blue
+    /// channels are swapped. Returns `None` for zero dimensions or a buffer
+    /// whose length is not exactly `width * height * 4`.
+    pub fn to_render_image(&self) -> Option<Arc<RenderImage>> {
+        let expected = u64::from(self.width)
+            .checked_mul(u64::from(self.height))?
+            .checked_mul(4)?;
+        if expected != self.rgba.len() as u64 {
+            return None;
+        }
+        let mut bgra = self.rgba.to_vec();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let frame =
+            ImageFrame::from_bgra(self.width, self.height, bgra, std::time::Duration::ZERO).ok()?;
+        Some(Arc::new(RenderImage::from_frames([frame])))
     }
 }
 
@@ -359,6 +381,26 @@ mod tests {
         assert_eq!((thumb.width, thumb.height), (1, 1));
         assert_eq!(thumb.byte_len(), 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_image_from_valid_1x1_rgba() {
+        let thumb = ThumbData {
+            width: 1,
+            height: 1,
+            rgba: Arc::new(vec![10, 20, 30, 40]),
+        };
+        assert!(thumb.to_render_image().is_some());
+    }
+
+    #[test]
+    fn render_image_rejects_mismatched_buffer_length() {
+        let thumb = ThumbData {
+            width: 2,
+            height: 1,
+            rgba: Arc::new(vec![0; 4]),
+        };
+        assert!(thumb.to_render_image().is_none());
     }
 
     #[test]

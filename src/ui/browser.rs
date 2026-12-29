@@ -1,9 +1,12 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, IntoElement, SharedString, Window, div, prelude::*, px,
+    AnyElement, App, Context, FocusHandle, IntoElement, SharedString, WeakEntity, Window, div,
+    prelude::*, px,
 };
 use meniscus_core::theme::Tokens;
 use meniscus_ui::app::{AppConfig, AppContext, AppHost, MeniscusApp, run_app};
@@ -12,7 +15,7 @@ use meniscus_ui::compositor;
 use meniscus_ui::controls;
 use meniscus_ui::icons::{self, IconName};
 use meniscus_ui::materials;
-use meniscus_ui::menu::MenuState;
+use meniscus_ui::menu::{MenuEntry, MenuItemKind, MenuState};
 use meniscus_ui::panel;
 use meniscus_ui::toast::{ToastData, toast_card};
 
@@ -137,6 +140,64 @@ impl PathBarState {
     }
 }
 
+/// User action dispatched from browser controls to `FileBrowserView`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BrowserAction {
+    Back,
+    Forward,
+    Up,
+    ToggleHidden,
+    ToggleViewMode,
+    NewTab,
+    SelectTab(usize),
+    NavigateTo(PathBuf),
+    ClosePreview,
+    DismissToast,
+    MenuAction(menus::FileMenuAction),
+    ToggleSubmenu(usize),
+}
+
+/// Toggle a top-level submenu in `state`, closing it if already open.
+pub fn toggle_menu_submenu(state: &mut MenuState, index: usize) {
+    if state.open_path == [index] {
+        state.open_path.clear();
+    } else {
+        state.open_path = vec![index];
+    }
+    state.active_index = Some(index);
+}
+
+/// Resolve a menu selection path (top-level, then child) to a file action.
+pub fn menu_path_to_action(entries: &[MenuEntry], path: &[usize]) -> Option<menus::FileMenuAction> {
+    let mut level = entries;
+    let mut id: Option<&str> = None;
+    for &index in path {
+        let entry = level.get(index)?;
+        if entry.disabled || entry.kind == MenuItemKind::Separator {
+            return None;
+        }
+        id = Some(entry.id.as_ref());
+        level = &entry.children;
+    }
+    let id = id?;
+    Some(match id {
+        "open" => menus::FileMenuAction::Open,
+        "rename" => menus::FileMenuAction::Rename,
+        "duplicate" => menus::FileMenuAction::Duplicate,
+        "copy" => menus::FileMenuAction::Copy,
+        "cut" => menus::FileMenuAction::Cut,
+        "paste" => menus::FileMenuAction::Paste,
+        "move-to-trash" => menus::FileMenuAction::MoveToTrash,
+        "delete-permanent" => menus::FileMenuAction::DeletePermanent,
+        "properties" => menus::FileMenuAction::Properties,
+        "new-folder" => menus::FileMenuAction::NewFolder,
+        _ if id.starts_with("open-with:") => {
+            menus::FileMenuAction::OpenWith(id.strip_prefix("open-with:")?.to_owned())
+        }
+        _ => return None,
+    })
+}
+
 /// Shared file browser view powering both normal mode and `--picker` mode 1:1.
 pub struct FileBrowserView {
     pub tabs: Vec<BrowserTab>,
@@ -159,8 +220,14 @@ pub struct FileBrowserView {
     pub thumb_cache: ThumbCache,
     watcher: Option<DirWatcher>,
     active_search: Option<SearchHandle>,
+    /// Generation of the most recent search; only hits from this
+    /// generation are applied to the active tab.
+    active_search_generation: Option<u64>,
+    search_generation: u64,
     active_op: Option<OpHandle>,
+    preview_rx: Option<async_channel::Receiver<(u64, preview::PreviewContent)>>,
     focus_handles: Option<BrowserFocusHandles>,
+    pending_action: Rc<RefCell<Option<BrowserAction>>>,
 }
 
 impl FileBrowserView {
@@ -217,8 +284,12 @@ impl FileBrowserView {
             thumb_cache: ThumbCache::new(128, 32 * 1024 * 1024),
             watcher,
             active_search: None,
+            active_search_generation: None,
+            search_generation: 0,
             active_op: None,
+            preview_rx: None,
             focus_handles: None,
+            pending_action: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -360,24 +431,35 @@ impl FileBrowserView {
         }
     }
 
+    /// Close the preview overlay and drop any pending load reply.
+    pub fn close_preview(&mut self) {
+        self.preview_rx = None;
+        self.preview.close();
+    }
+
     pub fn toggle_preview_for_selected(&mut self) {
         if self.preview.open {
-            self.preview.close();
+            self.close_preview();
             return;
         }
         if let Some(entry) = self.active_tab().and_then(BrowserTab::focused_entry) {
             let path = entry.path.clone();
             let generation = self.preview.open(path.clone());
-            let _ = preview::spawn_preview_load(path, generation);
+            self.preview_rx = Some(preview::spawn_preview_load(path, generation));
         }
     }
 
     pub fn start_search(&mut self, pattern: impl Into<String>) {
         let pattern = pattern.into();
         self.search_query = pattern.clone();
+        // Retire any previous search before starting a new one. Taking
+        // the handle drops it, which cancels and joins the worker, so
+        // stale hits cannot arrive after the replacement starts.
         if let Some(prev) = self.active_search.take() {
             prev.cancel();
         }
+        self.search_generation = self.search_generation.saturating_add(1);
+        self.active_search_generation = None;
         if pattern.is_empty() {
             self.refresh_active_tab();
             return;
@@ -390,6 +472,7 @@ impl FileBrowserView {
         };
         match SearchHandle::start(query) {
             Ok(handle) => {
+                self.active_search_generation = Some(self.search_generation);
                 self.active_search = Some(handle);
                 self.status_message = Some("Searching...".to_owned());
             }
@@ -400,6 +483,12 @@ impl FileBrowserView {
     }
 
     pub fn start_op(&mut self, job: OpJob) {
+        // Cancel the previous operation before replacing it so two
+        // operations never run concurrently against the same view.
+        if let Some(prev) = self.active_op.take() {
+            prev.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let handle = engine::spawn_op(job, ConflictPolicy::default());
         self.active_op = Some(handle);
         self.status_message = Some("Operation started...".to_owned());
@@ -432,6 +521,81 @@ impl FileBrowserView {
             self.error_message = Some(err.to_string());
         } else {
             self.status_message = Some("Bookmark saved".to_owned());
+        }
+    }
+
+    /// Apply and clear a queued action captured by a render callback
+    /// that has no `&mut App` (sidebar, menu panels). Returns whether
+    /// an action was applied.
+    pub fn drain_pending_action(&mut self) -> bool {
+        let action = self.pending_action.borrow_mut().take();
+        match action {
+            Some(action) => {
+                self.apply_action(action);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Apply a dispatched UI action. Returns `true` when state changed.
+    pub fn apply_action(&mut self, action: BrowserAction) -> bool {
+        match action {
+            BrowserAction::Back => self.go_back(),
+            BrowserAction::Forward => self.go_forward(),
+            BrowserAction::Up => self.go_up(),
+            BrowserAction::ToggleHidden => {
+                self.toggle_hidden();
+                true
+            }
+            BrowserAction::ToggleViewMode => {
+                self.toggle_view_mode();
+                true
+            }
+            BrowserAction::NewTab => {
+                let dir = self.current_dir();
+                self.new_tab(dir);
+                true
+            }
+            BrowserAction::SelectTab(index) => {
+                if index < self.tabs.len() {
+                    self.active_tab = index;
+                    let dir = self.current_dir();
+                    self.path_bar.sync_dir(&dir);
+                    true
+                } else {
+                    false
+                }
+            }
+            BrowserAction::NavigateTo(path) => {
+                self.navigate_to(path);
+                true
+            }
+            BrowserAction::ClosePreview => {
+                if self.preview.open {
+                    self.close_preview();
+                    true
+                } else {
+                    false
+                }
+            }
+            BrowserAction::DismissToast => {
+                if self.status_message.is_some() {
+                    self.status_message = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            BrowserAction::MenuAction(menu_action) => {
+                self.menu_open = false;
+                self.handle_menu_action(menu_action);
+                true
+            }
+            BrowserAction::ToggleSubmenu(index) => {
+                toggle_menu_submenu(&mut self.menu_state, index);
+                true
+            }
         }
     }
 
@@ -471,10 +635,10 @@ impl FileBrowserView {
             }
             menus::FileMenuAction::Copy => {
                 if let Some(src) = first {
-                    let dst = self.current_dir().join(
-                        src.file_name()
-                            .unwrap_or_else(|| std::ffi::OsStr::new("copy")),
-                    );
+                    let name = src
+                        .file_name()
+                        .map_or_else(|| "copy".to_owned(), |n| n.to_string_lossy().into_owned());
+                    let dst = self.current_dir().join(name);
                     self.start_op(OpJob::Copy { src, dst });
                 }
             }
@@ -488,10 +652,10 @@ impl FileBrowserView {
                 if let Some(payload) = self.drag_payload.take()
                     && let Some(src) = payload.paths.first().cloned()
                 {
-                    let dst = self.current_dir().join(
-                        src.file_name()
-                            .unwrap_or_else(|| std::ffi::OsStr::new("item")),
-                    );
+                    let name = src
+                        .file_name()
+                        .map_or_else(|| "item".to_owned(), |n| n.to_string_lossy().into_owned());
+                    let dst = self.current_dir().join(name);
                     if payload.is_move {
                         self.start_op(OpJob::Move { src, dst });
                     } else {
@@ -528,7 +692,7 @@ impl FileBrowserView {
                 true
             }
             (false, false, "escape") if self.preview.open => {
-                self.preview.close();
+                self.close_preview();
                 true
             }
             (false, false, "escape") if self.path_bar.editing => {
@@ -650,32 +814,91 @@ impl FileBrowserView {
     pub fn render_browser(
         &mut self,
         tokens: &Tokens,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        self.render_browser_with_actions(tokens, window, cx, Rc::new(|_, _| {}))
+    }
+
+    pub fn render_browser_with_actions(
+        &mut self,
+        tokens: &Tokens,
+        _window: &mut Window,
+        cx: &mut App,
+        dispatch: ActionDispatch,
+    ) -> AnyElement {
+        // Drain queued UI actions (e.g. sidebar clicks captured in
+        // `pending_action`) before building this frame so the render
+        // below reflects the applied state.
+        self.drain_pending_action();
+        // Drain preview load replies, applying only the current
+        // generation via `PreviewState::apply`.
+        if let Some(rx) = &self.preview_rx {
+            while let Ok((generation, content)) = rx.try_recv() {
+                self.preview.apply(generation, content);
+            }
+        }
         self.poll_watcher();
         if self.focus_handles.is_none() {
             self.focus_handles = Some(BrowserFocusHandles::new(cx));
         }
+        // Drain operation progress; retire the handle when the op
+        // reports `done` or its progress channel closes.
+        let mut op_done = false;
         if let Some(op) = &self.active_op {
-            while let Ok(progress) = op.progress.try_recv() {
-                if progress.done {
-                    self.status_message = Some("Operation finished".to_owned());
-                } else if let Some(err) = progress.error {
-                    self.error_message = Some(err);
+            loop {
+                match op.progress.try_recv() {
+                    Ok(progress) => {
+                        if progress.done {
+                            self.status_message = Some("Operation finished".to_owned());
+                            op_done = true;
+                        } else if let Some(err) = progress.error {
+                            self.error_message = Some(err);
+                        }
+                    }
+                    Err(async_channel::TryRecvError::Closed) => {
+                        op_done = true;
+                        break;
+                    }
+                    Err(async_channel::TryRecvError::Empty) => break,
                 }
             }
         }
+        if op_done {
+            self.active_op = None;
+        }
+        // Drain search hits only from the current generation, deduped
+        // by path against the active tab and within the batch. Retire
+        // the handle when its channel closes.
+        let search_current = self.active_search_generation == Some(self.search_generation);
         let mut hits = Vec::new();
-        if let Some(search) = &self.active_search {
-            while let Ok(hit) = search.rx.try_recv() {
-                hits.push(hit.entry);
+        let mut search_closed = false;
+        if search_current && let Some(search) = &self.active_search {
+            loop {
+                match search.rx.try_recv() {
+                    Ok(hit) => hits.push(hit.entry),
+                    Err(async_channel::TryRecvError::Closed) => {
+                        search_closed = true;
+                        break;
+                    }
+                    Err(async_channel::TryRecvError::Empty) => break,
+                }
             }
+        }
+        if search_closed {
+            self.active_search = None;
+            self.active_search_generation = None;
         }
         if !hits.is_empty()
             && let Some(tab) = self.active_tab_mut()
         {
-            tab.entries.extend(hits);
+            let mut seen: std::collections::HashSet<PathBuf> =
+                tab.entries.iter().map(|e| e.path.clone()).collect();
+            for hit in hits {
+                if seen.insert(hit.path.clone()) {
+                    tab.entries.push(hit);
+                }
+            }
         }
 
         let handles = self.focus_handles.as_ref();
@@ -692,71 +915,89 @@ impl FileBrowserView {
             AnyElement,
         ) = if let Some(h) = handles {
             (
-                button::icon_button_with_focus(
-                    "nav-back",
-                    "Back",
-                    icons::sized_icon(IconName::ArrowLeft, 15., inks.0),
-                    None,
-                    can_back,
-                    tokens,
-                    &h.back,
-                    |_, _, _| {},
-                )
+                {
+                    let d = dispatch.clone();
+                    button::icon_button_with_focus(
+                        "nav-back",
+                        "Back",
+                        icons::sized_icon(IconName::ArrowLeft, 15., inks.0),
+                        None,
+                        can_back,
+                        tokens,
+                        &h.back,
+                        move |_, _, cx| d(BrowserAction::Back, cx),
+                    )
+                }
                 .into_any_element(),
-                button::icon_button_with_focus(
-                    "nav-forward",
-                    "Forward",
-                    icons::sized_icon(IconName::ChevronRight, 15., inks.0),
-                    None,
-                    can_forward,
-                    tokens,
-                    &h.forward,
-                    |_, _, _| {},
-                )
+                {
+                    let d = dispatch.clone();
+                    button::icon_button_with_focus(
+                        "nav-forward",
+                        "Forward",
+                        icons::sized_icon(IconName::ChevronRight, 15., inks.0),
+                        None,
+                        can_forward,
+                        tokens,
+                        &h.forward,
+                        move |_, _, cx| d(BrowserAction::Forward, cx),
+                    )
+                }
                 .into_any_element(),
-                button::icon_button_with_focus(
-                    "nav-up",
-                    "Up",
-                    icons::sized_icon(IconName::ArrowLeft, 15., inks.0),
-                    None,
-                    dir.parent().is_some(),
-                    tokens,
-                    &h.up,
-                    |_, _, _| {},
-                )
+                {
+                    let d = dispatch.clone();
+                    button::icon_button_with_focus(
+                        "nav-up",
+                        "Up",
+                        icons::sized_icon(IconName::ArrowLeft, 15., inks.0),
+                        None,
+                        dir.parent().is_some(),
+                        tokens,
+                        &h.up,
+                        move |_, _, cx| d(BrowserAction::Up, cx),
+                    )
+                }
                 .into_any_element(),
-                button::icon_button_with_focus(
-                    "toggle-view",
-                    "Toggle list or grid",
-                    icons::sized_icon(IconName::Grid2x2, 15., inks.0),
-                    Some(self.view_mode == ViewMode::Grid),
-                    true,
-                    tokens,
-                    &h.view_toggle,
-                    |_, _, _| {},
-                )
+                {
+                    let d = dispatch.clone();
+                    button::icon_button_with_focus(
+                        "toggle-view",
+                        "Toggle list or grid",
+                        icons::sized_icon(IconName::Grid2x2, 15., inks.0),
+                        Some(self.view_mode == ViewMode::Grid),
+                        true,
+                        tokens,
+                        &h.view_toggle,
+                        move |_, _, cx| d(BrowserAction::ToggleViewMode, cx),
+                    )
+                }
                 .into_any_element(),
-                button::icon_button_with_focus(
-                    "toggle-hidden",
-                    "Show hidden files",
-                    icons::sized_icon(IconName::Search, 15., inks.0),
-                    Some(self.show_hidden),
-                    true,
-                    tokens,
-                    &h.hidden_toggle,
-                    |_, _, _| {},
-                )
+                {
+                    let d = dispatch.clone();
+                    button::icon_button_with_focus(
+                        "toggle-hidden",
+                        "Show hidden files",
+                        icons::sized_icon(IconName::Search, 15., inks.0),
+                        Some(self.show_hidden),
+                        true,
+                        tokens,
+                        &h.hidden_toggle,
+                        move |_, _, cx| d(BrowserAction::ToggleHidden, cx),
+                    )
+                }
                 .into_any_element(),
-                button::icon_button_with_focus(
-                    "new-tab",
-                    "New tab",
-                    icons::sized_icon(IconName::LayoutDashboard, 15., inks.0),
-                    None,
-                    true,
-                    tokens,
-                    &h.new_tab,
-                    |_, _, _| {},
-                )
+                {
+                    let d = dispatch.clone();
+                    button::icon_button_with_focus(
+                        "new-tab",
+                        "New tab",
+                        icons::sized_icon(IconName::LayoutDashboard, 15., inks.0),
+                        None,
+                        true,
+                        tokens,
+                        &h.new_tab,
+                        move |_, _, cx| d(BrowserAction::NewTab, cx),
+                    )
+                }
                 .into_any_element(),
             )
         } else {
@@ -810,6 +1051,7 @@ impl FileBrowserView {
             for (idx, tab) in self.tabs.iter().enumerate() {
                 let selected = idx == self.active_tab;
                 let label = format!("{} ({})", tab.title, tab.id);
+                let d = Rc::clone(&dispatch);
                 strip = strip.child(button::button(
                     SharedString::from(format!("tab-{idx}")),
                     label,
@@ -817,19 +1059,25 @@ impl FileBrowserView {
                     Some(selected),
                     true,
                     tokens,
-                    |_, _, _| {},
+                    move |_, _, cx| d(BrowserAction::SelectTab(idx), cx),
                 ));
             }
             root = root.child(strip);
         }
 
-        let sidebar_el = sidebar::render_sidebar(
+        let pending = Rc::clone(&self.pending_action);
+        let sidebar_el = sidebar::render_sidebar_interactive(
             "rfiles-sidebar",
             &self.bookmarks,
             &self.volumes,
             &dir,
             self.drop_hover_path.as_deref(),
             tokens,
+            move |selection| {
+                if let Some(path) = selection.path() {
+                    *pending.borrow_mut() = Some(BrowserAction::NavigateTo(path));
+                }
+            },
         );
 
         let (entries, selected, focused, scroll_offset) = match self.active_tab() {
@@ -886,11 +1134,12 @@ impl FileBrowserView {
         }
 
         if self.preview.open {
+            let d = Rc::clone(&dispatch);
             main_area = main_area.child(preview::render_preview_overlay(
                 "rfiles-quick-preview",
                 &self.preview,
                 tokens,
-                |_, _, _| {},
+                move |_, _, cx| d(BrowserAction::ClosePreview, cx),
             ));
         }
 
@@ -899,13 +1148,24 @@ impl FileBrowserView {
             {
                 let handlers = mime::find_handlers_for_mime(&entry.mime_hint);
                 let items = menus::build_file_context_menu(&entry.name, &handlers, false);
+                // `menu_panel` callbacks receive no `&mut App`, so queue the
+                // action and drain it at the end of this render.
+                let pending_select = Rc::clone(&self.pending_action);
+                let pending_toggle = Rc::clone(&self.pending_action);
+                let items_for_select = items.clone();
                 menus::render_file_menu(
                     "rfiles-context-menu",
                     &items,
                     &self.menu_state,
                     tokens,
-                    |_| {},
-                    |_| {},
+                    move |path| {
+                        if let Some(action) = menu_path_to_action(&items_for_select, path) {
+                            *pending_select.borrow_mut() = Some(BrowserAction::MenuAction(action));
+                        }
+                    },
+                    move |index| {
+                        *pending_toggle.borrow_mut() = Some(BrowserAction::ToggleSubmenu(index));
+                    },
                 )
             } else {
                 let items = menus::build_empty_dir_menu(false);
@@ -925,13 +1185,14 @@ impl FileBrowserView {
                 body: msg.clone(),
                 actions: Vec::new(),
             };
+            let d = Rc::clone(&dispatch);
             main_area = main_area.child(toast_card(
                 &data,
                 tokens,
                 cx,
                 |_, _| {},
                 |_, _, _| {},
-                |_, _| {},
+                move |_, cx| d(BrowserAction::DismissToast, cx),
             ));
         }
 
@@ -954,16 +1215,21 @@ impl FileBrowserView {
             ))
             .child("Space: Quick Preview · Ctrl+L: Path · Ctrl+A: Select All");
 
-        root.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(div().w(px(220.)).flex_shrink_0().child(sidebar_el))
-                .child(main_area),
-        )
-        .child(status)
-        .into_any_element()
+        let element = root
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(div().w(px(220.)).flex_shrink_0().child(sidebar_el))
+                    .child(main_area),
+            )
+            .child(status)
+            .into_any_element();
+        // Safety net for actions queued while this frame was built;
+        // the top-of-render drain handles the common sidebar case.
+        self.drain_pending_action();
+        element
     }
 }
 
@@ -979,6 +1245,9 @@ fn dir_title(dir: &Path) -> String {
         |n| n.to_string_lossy().into_owned(),
     )
 }
+
+/// Callback type for dispatching [`BrowserAction`]s with GPUI [`App`] access.
+pub type ActionDispatch = Rc<dyn Fn(BrowserAction, &mut App)>;
 
 /// Top-level `MeniscusApp` wrapper for normal file browsing.
 pub struct BrowserApp {
@@ -1011,7 +1280,17 @@ impl MeniscusApp for BrowserApp {
     ) -> AnyElement {
         let tokens = ctx.tokens().clone();
         compositor::configure_window(window, &tokens, true);
-        let content = self.view.render_browser(&tokens, window, cx);
+        let weak: WeakEntity<AppHost<Self>> = cx.entity().downgrade();
+        let dispatch: ActionDispatch = Rc::new(move |action, cx| {
+            let _ = weak.update(cx, |host, cx| {
+                if host.app_mut().view.apply_action(action) {
+                    cx.notify();
+                }
+            });
+        });
+        let content = self
+            .view
+            .render_browser_with_actions(&tokens, window, cx, dispatch);
         let keyed = div()
             .size_full()
             .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, cx| {
@@ -1057,6 +1336,87 @@ mod tests {
         view.navigate_to(PathBuf::from("/tmp"));
         assert!(view.go_up());
         assert_eq!(view.current_dir(), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn browser_action_dispatch_updates_view_state() {
+        let mut view = FileBrowserView::new(Some(PathBuf::from("/tmp")));
+        assert!(view.apply_action(BrowserAction::ToggleViewMode));
+        assert_eq!(view.view_mode, ViewMode::Grid);
+        assert!(view.apply_action(BrowserAction::ToggleViewMode));
+        assert_eq!(view.view_mode, ViewMode::List);
+        view.status_message = Some("hello".to_owned());
+        assert!(view.apply_action(BrowserAction::DismissToast));
+        assert!(view.status_message.is_none());
+        assert!(view.apply_action(BrowserAction::NewTab));
+        assert_eq!(view.tabs.len(), 2);
+        assert!(view.apply_action(BrowserAction::SelectTab(0)));
+        assert_eq!(view.active_tab, 0);
+        assert!(!view.apply_action(BrowserAction::SelectTab(99)));
+        assert!(!view.preview.open);
+        let mut state = MenuState::default();
+        toggle_menu_submenu(&mut state, 1);
+        assert_eq!(state.open_path, vec![1]);
+        toggle_menu_submenu(&mut state, 1);
+        assert!(state.open_path.is_empty());
+    }
+
+    #[test]
+    fn menu_path_resolves_top_level_and_submenu() {
+        let entries = menus::build_file_context_menu("x", &[], true);
+        assert_eq!(
+            menu_path_to_action(&entries, &[0]),
+            Some(menus::FileMenuAction::Open)
+        );
+        assert!(menu_path_to_action(&entries, &[]).is_none());
+        assert!(menu_path_to_action(&entries, &[99]).is_none());
+    }
+
+    #[test]
+    fn close_preview_drops_pending_receiver() {
+        let dir =
+            std::env::temp_dir().join(format!("rfiles-preview-rx-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("sample.txt"), b"hello");
+        let mut view = FileBrowserView::new(Some(dir.clone()));
+        assert!(view.preview_rx.is_none());
+        view.toggle_preview_for_selected();
+        assert!(view.preview.open);
+        assert!(view.preview_rx.is_some());
+        view.close_preview();
+        assert!(!view.preview.open);
+        assert!(view.preview_rx.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_op_replaces_previous_handle() {
+        let mut view = FileBrowserView::new(Some(PathBuf::from("/tmp")));
+        view.start_op(OpJob::Mkdir {
+            path: PathBuf::from("/tmp/rfiles-op-probe-1"),
+        });
+        assert!(view.active_op.is_some());
+        assert!(
+            view.active_op
+                .as_ref()
+                .is_some_and(|op| !op.cancel.load(std::sync::atomic::Ordering::Relaxed))
+        );
+        view.start_op(OpJob::Mkdir {
+            path: PathBuf::from("/tmp/rfiles-op-probe-2"),
+        });
+        assert!(view.active_op.is_some());
+    }
+
+    #[test]
+    fn empty_search_retires_previous_search() {
+        let mut view = FileBrowserView::new(Some(PathBuf::from("/tmp")));
+        view.start_search("needle");
+        assert!(view.active_search.is_some());
+        let generation = view.search_generation;
+        view.start_search("");
+        assert!(view.active_search.is_none());
+        assert!(view.active_search_generation.is_none());
+        assert_eq!(view.search_generation, generation + 1);
     }
 
     #[test]

@@ -190,6 +190,29 @@ mod tests {
     }
 
     #[test]
+    fn decodes_trailing_percent_escapes() {
+        // The guard `index + 2 < bytes.len()` requires index + 3 <= len,
+        // so an escape ending exactly at the last byte still decodes.
+        assert_eq!(
+            parse_file_uri_list("file:///tmp/%41%42"),
+            vec![PathBuf::from("/tmp/AB")]
+        );
+        assert_eq!(
+            parse_file_uri_list("file:///tmp/100%25"),
+            vec![PathBuf::from("/tmp/100%")]
+        );
+        // Incomplete or non-hex escapes stay literal.
+        assert_eq!(
+            parse_file_uri_list("file:///tmp/a%4"),
+            vec![PathBuf::from("/tmp/a%4")]
+        );
+        assert_eq!(
+            parse_file_uri_list("file:///tmp/a%4G"),
+            vec![PathBuf::from("/tmp/a%4G")]
+        );
+    }
+
+    #[test]
     fn drag_payload_new_preserves_fields() {
         let payload = DragPayload::new(vec![PathBuf::from("/tmp/a.txt")], true);
         assert_eq!(payload.paths, vec![PathBuf::from("/tmp/a.txt")]);

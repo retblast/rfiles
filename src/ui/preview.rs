@@ -6,7 +6,10 @@
 //! generations.
 
 use crate::ui::thumbs::{ThumbData, load_thumbnail_sync};
-use gpui::{AnyElement, ClickEvent, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, ClickEvent, IntoElement, ObjectFit, SharedString, StyledImage, Window, div, img,
+    prelude::*, px,
+};
 use meniscus_core::theme::{BackdropRetention, Tokens};
 use meniscus_ui::icons::{IconName, icon};
 use meniscus_ui::theme::button::icon_button;
@@ -304,6 +307,13 @@ pub fn render_preview_overlay(
     if !state.open {
         return div().into_any_element();
     }
+    // Evaluate the backdrop retention policy for the current content on
+    // every render so animated/media previews are flagged for cache
+    // bypass. Element-level retention forwarding through GPUI is pending
+    // upstream; the decision is logged here and `frost_panel` renders
+    // the overlay regardless.
+    let retention = preview_backdrop_retention(&state.content);
+    log::debug!("preview backdrop retention: {retention:?}");
     let title = state
         .target_path
         .as_ref()
@@ -346,15 +356,19 @@ fn preview_body(state: &PreviewState) -> AnyElement {
             thumb,
         } => {
             let dimensions = format!("{width} × {height} · {format_name} · {size_bytes} bytes");
-            let pixels = thumb
-                .as_ref()
-                .map(|thumb| format!("Thumbnail: {} × {}", thumb.width, thumb.height));
+            let image = thumb.as_ref().and_then(|thumb| thumb.to_render_image());
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .child(div().child(dimensions))
-                .children(pixels.map(|text| div().child(text)))
+                .children(image.map(|render_image| {
+                    img(render_image)
+                        .max_w(px(432.))
+                        .max_h(px(320.))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                }))
                 .into_any_element()
         }
         PreviewContent::Text {
@@ -472,23 +486,17 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("notes.txt");
         let _ = std::fs::write(&path, "one\ntwo\nthree\n");
-        match load_preview_sync(&path) {
+        let ok = match load_preview_sync(&path) {
             PreviewContent::Text {
                 line_count,
                 truncated,
                 size_bytes,
                 ..
-            } => {
-                assert_eq!(line_count, 3);
-                assert!(!truncated);
-                assert_eq!(size_bytes, 14);
-            }
-            _ => {
-                let _ = std::fs::remove_dir_all(&dir);
-                panic!("expected text preview");
-            }
-        }
+            } => line_count == 3 && !truncated && size_bytes == 14,
+            _ => false,
+        };
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "expected bounded text preview with 3 lines");
     }
 
     #[test]
@@ -496,24 +504,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rfiles-preview-dir-{}", std::process::id()));
         let _ = std::fs::create_dir_all(dir.join("sub"));
         let _ = std::fs::write(dir.join("a.txt"), b"hi");
-        match load_preview_sync(&dir) {
+        let ok = match load_preview_sync(&dir) {
             PreviewContent::Directory {
                 item_count,
                 dir_count,
                 total_bytes,
                 truncated,
-            } => {
-                assert_eq!(item_count, 2);
-                assert_eq!(dir_count, 1);
-                assert_eq!(total_bytes, 2);
-                assert!(!truncated);
-            }
-            _ => {
-                let _ = std::fs::remove_dir_all(&dir);
-                panic!("expected directory preview");
-            }
-        }
+            } => item_count == 2 && dir_count == 1 && total_bytes == 2 && !truncated,
+            _ => false,
+        };
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "expected directory preview counts");
     }
 
     #[test]
@@ -522,28 +523,25 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("doc.pdf");
         let _ = std::fs::write(&path, b"%PDF-1.4");
-        match load_preview_sync(&path) {
+        let ok = match load_preview_sync(&path) {
             PreviewContent::MediaMeta {
                 mime, size_bytes, ..
-            } => {
-                assert_eq!(mime, "application/pdf");
-                assert_eq!(size_bytes, 8);
-            }
-            _ => {
-                let _ = std::fs::remove_dir_all(&dir);
-                panic!("expected media metadata");
-            }
-        }
+            } => mime == "application/pdf" && size_bytes == 8,
+            _ => false,
+        };
         let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "expected media metadata for pdf");
     }
 
     #[test]
     fn spawn_returns_generation_and_content() {
         let receiver = spawn_preview_load(PathBuf::from("/nonexistent-rfiles-preview.txt"), 7);
-        let Ok((generation, content)) = receiver.recv_blocking() else {
-            panic!("expected preview reply");
+        let ok = match receiver.recv_blocking() {
+            Ok((generation, content)) => {
+                generation == 7 && matches!(content, PreviewContent::Error(_))
+            }
+            Err(_) => false,
         };
-        assert_eq!(generation, 7);
-        assert!(matches!(content, PreviewContent::Error(_)));
+        assert!(ok, "expected preview reply for generation 7");
     }
 }

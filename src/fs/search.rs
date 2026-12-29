@@ -1,14 +1,18 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use async_channel::Receiver;
 
 use crate::Result;
-use crate::fs::entry::{FileEntry, read_dir_sync};
+use crate::fs::entry::{FileEntry, FileKind, read_dir_sync};
 
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".hg", ".svn"];
+const MAX_DEPTH: usize = 64;
+const SEND_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
@@ -60,8 +64,40 @@ impl Drop for SearchHandle {
     }
 }
 
-fn matches(pattern: &str, name: &str) -> bool {
-    pattern.is_empty() || name.to_lowercase().contains(&pattern.to_lowercase())
+fn matches_lower(pattern_lower: &str, name: &str) -> bool {
+    pattern_lower.is_empty() || name.to_lowercase().contains(pattern_lower)
+}
+
+#[cfg(unix)]
+fn dir_identity(dir: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(_dir: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
+fn send_hit(
+    sender: &async_channel::Sender<SearchHit>,
+    hit: SearchHit,
+    cancel: &AtomicBool,
+) -> bool {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        match sender.try_send(hit.clone()) {
+            Ok(()) => return true,
+            Err(async_channel::TrySendError::Full(_)) => {
+                std::thread::sleep(SEND_RETRY_INTERVAL);
+            }
+            Err(async_channel::TrySendError::Closed(_)) => return false,
+        }
+    }
 }
 
 fn run_search(
@@ -69,11 +105,21 @@ fn run_search(
     sender: async_channel::Sender<SearchHit>,
     cancel: Arc<AtomicBool>,
 ) {
-    let mut stack = vec![query.root.clone()];
+    let pattern_lower = query.pattern.to_lowercase();
+    let mut visited: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(query.root.clone(), 0)];
     let mut found = 0usize;
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) || found >= query.max_results {
             return;
+        }
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        if let Some(identity) = dir_identity(&dir)
+            && !visited.insert(identity)
+        {
+            continue;
         }
         let Ok(listing) = read_dir_sync(&dir, query.include_hidden, &cancel) else {
             continue;
@@ -82,28 +128,29 @@ fn run_search(
             if cancel.load(Ordering::Relaxed) || found >= query.max_results {
                 return;
             }
-            let is_dir = entry.kind == crate::fs::entry::FileKind::Dir;
+            let is_dir = entry.kind == FileKind::Dir;
             if is_dir && IGNORED_DIRS.contains(&entry.name.as_str()) {
                 continue;
             }
-            if matches(&query.pattern, &entry.name) {
+            if matches_lower(&pattern_lower, &entry.name) {
                 let relative = entry
                     .path
                     .strip_prefix(&query.root)
                     .map_or_else(|_| entry.path.clone(), PathBuf::from);
-                if sender
-                    .send_blocking(SearchHit {
+                if !send_hit(
+                    &sender,
+                    SearchHit {
                         entry: entry.clone(),
                         relative_path: relative,
-                    })
-                    .is_err()
-                {
+                    },
+                    &cancel,
+                ) {
                     return;
                 }
                 found += 1;
             }
-            if is_dir {
-                stack.push(entry.path);
+            if is_dir && depth < MAX_DEPTH {
+                stack.push((entry.path, depth + 1));
             }
         }
     }
