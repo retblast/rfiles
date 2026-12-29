@@ -14,9 +14,9 @@ gpui = { git = "https://github.com/retblast/gpui.git", branch = "meniscus" }
 gpui_platform = { git = "https://github.com/retblast/gpui.git", branch = "meniscus", features = ["wayland"] }
 image = { version = "=0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 log = "=0.4.35"
-meniscus-client = { git = "https://github.com/retblast/meniscus.git", rev = "5b62d2ee92e046d5875ff14080b8fb268f263bbf" }
-meniscus-core = { git = "https://github.com/retblast/meniscus.git", rev = "5b62d2ee92e046d5875ff14080b8fb268f263bbf" }
-meniscus-ui = { git = "https://github.com/retblast/meniscus.git", rev = "5b62d2ee92e046d5875ff14080b8fb268f263bbf" }
+meniscus-client = { git = "https://github.com/retblast/meniscus.git", rev = "d6a596c11f4847eda2185de621ef8ec6a16f2a5c" }
+meniscus-core = { git = "https://github.com/retblast/meniscus.git", rev = "d6a596c11f4847eda2185de621ef8ec6a16f2a5c" }
+meniscus-ui = { git = "https://github.com/retblast/meniscus.git", rev = "d6a596c11f4847eda2185de621ef8ec6a16f2a5c" }
 zbus = "=5.19.0"
 
 [lints.rust]

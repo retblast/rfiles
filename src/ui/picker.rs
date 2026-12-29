@@ -129,11 +129,10 @@ pub fn build_picker_bar(
             .clone()
             .unwrap_or_else(|| "Select".to_owned())
     };
-    let accept_btn = button::droplet(
+    let accept_btn = button::button(
         "picker-accept",
         accept_label.clone(),
         accept_label,
-        button::Tone::Accent,
         None,
         true,
         tokens,
