@@ -5,8 +5,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, IntoElement, SharedString, WeakEntity, Window, div,
-    prelude::*, px,
+    AnyElement, App, Context, FocusHandle, IntoElement, SharedString, UiSnapshotIpcHandle,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use meniscus_core::theme::Tokens;
 use meniscus_ui::app::{AppConfig, AppContext, AppHost, MeniscusApp, run_app};
@@ -228,6 +228,9 @@ pub struct FileBrowserView {
     preview_rx: Option<async_channel::Receiver<(u64, preview::PreviewContent)>>,
     focus_handles: Option<BrowserFocusHandles>,
     pending_action: Rc<RefCell<Option<BrowserAction>>>,
+    /// Keeps the opt-in UI snapshot socket server alive; dropping it
+    /// stops the server and removes the socket file.
+    _snapshot_ipc: Option<UiSnapshotIpcHandle>,
 }
 
 impl FileBrowserView {
@@ -290,6 +293,28 @@ impl FileBrowserView {
             preview_rx: None,
             focus_handles: None,
             pending_action: Rc::new(RefCell::new(None)),
+            _snapshot_ipc: None,
+        }
+    }
+
+    /// Start the opt-in UI snapshot socket when `GPUI_UI_SNAPSHOT_SOCKET`
+    /// is set to a non-empty path. Does nothing when unset or empty.
+    pub fn start_snapshot_ipc(&mut self, window: &mut Window, cx: &mut App) {
+        let Ok(path) = std::env::var("GPUI_UI_SNAPSHOT_SOCKET") else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        window.set_ui_snapshot_enabled(true);
+        match window.start_ui_snapshot_socket(PathBuf::from(&path), cx) {
+            Ok(handle) => {
+                self._snapshot_ipc = Some(handle);
+                log::info!("UI snapshot socket listening at {path}");
+            }
+            Err(err) => {
+                log::warn!("Failed to start UI snapshot socket at {path}: {err}");
+            }
         }
     }
 
@@ -1240,8 +1265,9 @@ impl FileBrowserView {
                 app: "rfiles".into(),
                 summary: "Status".into(),
                 body: msg.clone(),
-                actions: Vec::new(),
-            };
+                ..Default::default()
+            }
+            .persistent();
             let d = Rc::clone(&dispatch);
             main_area = main_area.child(toast_card(
                 &data,
@@ -1322,14 +1348,14 @@ impl MeniscusApp for BrowserApp {
             .with_default_size(px(1200.), px(760.))
     }
 
-    fn init(_ctx: &mut AppContext, _window: &mut Window, _cx: &mut Context<AppHost<Self>>) -> Self {
+    fn init(_ctx: &mut AppContext, window: &mut Window, cx: &mut Context<AppHost<Self>>) -> Self {
         let initial = std::env::args()
             .skip(1)
             .find(|a| !a.starts_with('-'))
             .map(PathBuf::from);
-        Self {
-            view: FileBrowserView::new(initial),
-        }
+        let mut view = FileBrowserView::new(initial);
+        view.start_snapshot_ipc(window, cx);
+        Self { view }
     }
 
     fn render_content(
