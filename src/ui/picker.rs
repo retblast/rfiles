@@ -227,9 +227,14 @@ impl MeniscusApp for PickerApp {
                 }
             });
         });
-        let browser_el = self
-            .browser
-            .render_browser_with_actions(&tokens, window, cx, dispatch);
+        let mut toast_sink = |data: meniscus_ui::toast::ToastData| ctx.show_toast(data);
+        let browser_el = self.browser.render_browser_with_actions(
+            &tokens,
+            window,
+            cx,
+            dispatch,
+            Some(&mut toast_sink),
+        );
         let cancel_slot = self.exit_slot.clone();
         let accept_picker = self.picker.clone();
         let accept_slot = self.exit_slot.clone();
@@ -241,15 +246,17 @@ impl MeniscusApp for PickerApp {
         let bar = build_picker_bar(
             &self.picker,
             &tokens,
-            move |_, _, _| {
+            move |_, window, _| {
                 let _ = cancel_slot.resolve(AppOutcome::Cancelled);
+                window.remove_window();
             },
-            move |_, _, _| {
+            move |_, window, _| {
                 if let Some(selection) =
                     accept_picker.accept_selection(&accept_dir, &accept_selected)
                 {
                     if accept_slot.resolve(AppOutcome::Accepted(selection)) {
                         log::info!("Picker accepted");
+                        window.remove_window();
                     }
                 } else {
                     log::info!("Picker accept ignored: no valid selection");
@@ -260,6 +267,11 @@ impl MeniscusApp for PickerApp {
             .flex()
             .flex_col()
             .size_full()
+            .on_key_down(cx.listener(|host, event: &gpui::KeyDownEvent, _, cx| {
+                if crate::ui::browser::browser_key_down(&mut host.app_mut().browser, event) {
+                    cx.notify();
+                }
+            }))
             .child(div().flex_1().min_h_0().child(browser_el))
             .child(bar);
         panel::window_shell("rfiles-picker-window", body, &tokens).into_any_element()

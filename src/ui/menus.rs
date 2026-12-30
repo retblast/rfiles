@@ -1,8 +1,10 @@
 //! Context-menu builders and renderers for file and empty-directory entries.
 
 use gpui::{AnyElement, IntoElement, SharedString};
+use meniscus_ui::materials;
+use meniscus_ui::menu::MenuItemKind;
 
-use meniscus_ui::menu::{MenuEntry, MenuState, SimpleMenuItem, menu_panel, simple_menu_panel};
+use meniscus_ui::menu::{MenuEntry, MenuState, SimpleMenuItem, simple_menu_panel};
 use meniscus_ui::theme::Tokens;
 
 use crate::fs::mime::DesktopApp;
@@ -82,25 +84,81 @@ pub fn build_empty_dir_menu(can_paste: bool) -> Vec<SimpleMenuItem> {
 /// the same index-path convention as `meniscus_ui::menu::menu_panel`:
 /// top-level selections pass `[index]`, submenu selections pass
 /// `[submenu_index, child_index]`, and submenu toggles pass the
-/// top-level index.
+/// top-level index. Unlike `menu_panel`, handlers receive `Window` and
+/// `App` so callers can dispatch and notify directly.
+///
+/// This renders rows directly instead of delegating to `menu_panel`,
+/// because `menu_panel` discards `Window`/`App` in its callbacks.
 pub fn render_file_menu(
     id: impl Into<SharedString>,
     entries: &[MenuEntry],
     state: &MenuState,
     tokens: &Tokens,
-    on_select: impl Fn(&[usize]) + 'static,
-    on_toggle_submenu: impl Fn(usize) + 'static,
+    on_select: impl Fn(&[usize], &mut gpui::Window, &mut gpui::App) + 'static,
+    on_toggle_submenu: impl Fn(usize, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    menu_panel(
-        id,
-        entries,
-        state.open_path.first().copied(),
-        state.active_index,
-        tokens,
-        on_select,
-        on_toggle_submenu,
-    )
-    .into_any_element()
+    use gpui::{div, prelude::*, px};
+    use meniscus_ui::icons::IconName;
+    use meniscus_ui::row::Row;
+    use std::sync::Arc;
+    let on_select = Arc::new(on_select);
+    let on_toggle = Arc::new(on_toggle_submenu);
+    let open_submenu = state.open_path.first().copied();
+    let mut content = div().flex().flex_col().gap(px(2.));
+    for (i, entry) in entries.iter().enumerate() {
+        match entry.kind {
+            MenuItemKind::Separator => {
+                content = content.child(
+                    div()
+                        .h(px(1.))
+                        .bg(materials::to_rgba(tokens.hairline))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            MenuItemKind::Submenu => {
+                let callback = on_toggle.clone();
+                let mut row = Row::new(format!("{}-{i}", entry.id), entry.label.clone())
+                    .leading_icon(IconName::ChevronRight)
+                    .selected(state.active_index == Some(i))
+                    .disabled(entry.disabled);
+                if !entry.disabled {
+                    row = row.on_click(move |_, window, cx| callback(i, window, cx));
+                }
+                content = content.child(row.build(tokens));
+                if open_submenu == Some(i) {
+                    for (child_index, child) in entry.children.iter().enumerate() {
+                        if child.kind != MenuItemKind::Action {
+                            continue;
+                        }
+                        let callback = on_select.clone();
+                        let path = [i, child_index];
+                        let mut row = Row::new(
+                            format!("{}-{i}-{child_index}", entry.id),
+                            child.label.clone(),
+                        )
+                        .disabled(child.disabled);
+                        if !child.disabled && child.kind == MenuItemKind::Action {
+                            row = row.on_click(move |_, window, cx| callback(&path, window, cx));
+                        }
+                        content = content.child(row.build(tokens));
+                    }
+                }
+            }
+            _ => {
+                let callback = on_select.clone();
+                let path = [i];
+                let mut row = Row::new(format!("{}-{i}", entry.id), entry.label.clone())
+                    .selected(state.active_index == Some(i))
+                    .disabled(entry.disabled);
+                if !entry.disabled {
+                    row = row.on_click(move |_, window, cx| callback(&path, window, cx));
+                }
+                content = content.child(row.build(tokens));
+            }
+        }
+    }
+    meniscus_ui::panel::frost_panel(id, 1.0, content, tokens).into_any_element()
 }
 
 /// Render a pointer-driven simple menu.

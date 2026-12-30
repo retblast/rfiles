@@ -64,6 +64,7 @@ fn snapshot(dir: &Path) -> std::io::Result<Snapshot> {
 type StopFlag = Arc<(Mutex<bool>, Condvar)>;
 
 pub struct DirWatcher {
+    dir: PathBuf,
     cancel: Arc<AtomicBool>,
     stop_flag: StopFlag,
     handle: Option<JoinHandle<()>>,
@@ -77,34 +78,57 @@ impl DirWatcher {
         let thread_cancel = Arc::clone(&cancel);
         let stop_flag: StopFlag = Arc::new((Mutex::new(false), Condvar::new()));
         let thread_stop = Arc::clone(&stop_flag);
-        let mut previous = snapshot(&dir).unwrap_or_default();
+        let watched_dir = dir.clone();
         let builder = std::thread::Builder::new().name("rfiles-dir-watcher".to_owned());
         let handle = builder
             .spawn(move || {
-                let mut stopped = match thread_stop.0.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
+                // Initial snapshot on the worker thread, never on the
+                // caller (UI) thread.
+                let mut previous = match snapshot(&dir) {
+                    Ok(items) => items,
+                    Err(err) => {
+                        log::warn!(
+                            "dir watcher: initial snapshot of {} failed: {err}",
+                            dir.display()
+                        );
+                        Vec::new()
+                    }
                 };
-                while !thread_cancel.load(Ordering::Relaxed) && !*stopped {
+                loop {
+                    let stopped = match thread_stop.0.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if thread_cancel.load(Ordering::Relaxed) || *stopped {
+                        break;
+                    }
                     let wait = thread_stop
                         .1
                         .wait_timeout(stopped, interval)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    stopped = wait.0;
-                    if thread_cancel.load(Ordering::Relaxed) || *stopped {
+                    let should_stop = thread_cancel.load(Ordering::Relaxed) || *wait.0;
+                    // Drop the stop-flag guard before touching the
+                    // filesystem so snapshot() cannot block stop().
+                    drop(wait);
+                    if should_stop {
                         break;
                     }
                     // Preserve previous snapshot on transient errors.
-                    if let Ok(current) = snapshot(&dir)
-                        && current != previous
-                    {
-                        previous = current;
-                        let _ = sender.try_send(());
+                    match snapshot(&dir) {
+                        Ok(current) if current != previous => {
+                            previous = current;
+                            let _ = sender.try_send(());
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            log::warn!("dir watcher: snapshot of {} failed: {err}", dir.display());
+                        }
                     }
                 }
             })
             .map_err(crate::Error::io)?;
         Ok(Self {
+            dir: watched_dir,
             cancel,
             stop_flag,
             handle: Some(handle),
@@ -112,19 +136,23 @@ impl DirWatcher {
         })
     }
 
+    pub fn watched_dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn refresh_rx(&self) -> &Receiver<()> {
         &self.rx
     }
 
     fn shutdown(&mut self) {
+        // Non-blocking: signal the worker and detach its handle. Never
+        // join() here; this runs on the UI thread via Drop/stop().
         self.cancel.store(true, Ordering::Relaxed);
         if let Ok(mut stopped) = self.stop_flag.0.lock() {
             *stopped = true;
         }
         self.stop_flag.1.notify_all();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.handle.take();
     }
 
     pub fn stop(mut self) {
@@ -148,6 +176,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rfiles-watch-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let watcher = DirWatcher::new(dir.clone(), Duration::from_millis(10))?;
+        // Let the worker take its initial snapshot before mutating.
+        std::thread::sleep(Duration::from_millis(100));
         fs::write(dir.join("new.txt"), b"hi").map_err(crate::Error::io)?;
         let result = recv_with_timeout(&watcher.rx, Duration::from_secs(2));
         assert!(result);

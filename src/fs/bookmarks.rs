@@ -139,7 +139,10 @@ pub fn load_bookmarks() -> Result<Vec<Bookmark>> {
     match fs::read_to_string(&path) {
         Ok(content) => Ok(parse_gtk_bookmarks(&content)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(source) => Err(crate::Error::io_path(&path, source)),
+        Err(source) => {
+            log::warn!("failed to read bookmarks from {}: {source}", path.display());
+            Err(crate::Error::io_path(&path, source))
+        }
     }
 }
 
