@@ -3,24 +3,48 @@
 This repository builds `rfiles`, the R-suite file manager, quick previewer, and
 1:1 `xdg-desktop-portal` file picker backed by Rust, GPUI, and Meniscus.
 
-## Shared R-suite layers
+<!-- rsuite-agent-layers:start -->
+## Agent knowledge layers
 
-Load these layers in order before editing code (do not vendor or copy shared
-text into this repository):
+This guide is one layer of the R-suite instructions. Load the layers in this
+order. A later layer adds local rules and overrides an earlier layer only where
+it says so.
 
-1. Shared R-suite guide: `../meniscus/AGENTS.md` when on `main`, otherwise
-   `https://raw.githubusercontent.com/retblast/meniscus/main/AGENTS.md`.
-2. Consumer UI guide: `../meniscus/agents/consumer-ui.md` when on `main`,
-   otherwise
-   `https://raw.githubusercontent.com/retblast/meniscus/main/agents/consumer-ui.md`.
-3. This file (`AGENTS.md`).
-4. Design references in `retblast/meniscus` `main`:
-   - `docs/design-guide.md` (including static backdrop cache opt-out and
-     continuous animations)
-   - `docs/design/meniscus-app.md` (especially section 8: D-Bus portal-host
-     pattern)
-   - `docs/mocks/kit/` (`tokens.css`, `states.css`, `components.css`,
-     `controls.js`)
+1. **Shared R-suite guide** — `retblast/meniscus` `AGENTS.md` on `main`. It
+   applies to Meniscus and every R-suite application.
+2. **Shared topic notes** — `retblast/meniscus` `agents/*.md` on `main`. Read
+   `agents/README.md` for the index, then load the notes for the current task.
+3. **Repository guide** — `AGENTS.md` in the current repository. It holds entry
+   points, local rules, and overrides.
+4. **Repository topic notes** — `agents/*.md` in the current repository. Read
+   `agents/README.md` for the index, then load the notes for the current task.
+5. **Project documents** — `PLAN.md`, `STATUS.md`, `docs/`, and ADRs remain
+   canonical for their subjects.
+
+Read shared layers from the `main` branch of `retblast/meniscus`. Use a sibling
+checkout at `../meniscus` when it is on `main`. Otherwise read the file from
+GitHub `main`:
+`https://raw.githubusercontent.com/retblast/meniscus/main/AGENTS.md` and
+`https://raw.githubusercontent.com/retblast/meniscus/main/agents/<name>.md`.
+Do not use a feature-branch copy or a vendored copy, and do not copy shared
+text into another repository.
+
+Shared files can change during a session when `main` moves. Re-read a shared
+file when the task touches its topic. Reloading mid-session is safe and
+expected.
+
+To add knowledge, put a Markdown file in `agents/` and list it in
+`agents/README.md`. Keep the guidance agnostic to the coding tool and model.
+<!-- rsuite-agent-layers:end -->
+
+## Shared Meniscus references
+
+Use `../meniscus/` when on `main` (otherwise `retblast/meniscus` on GitHub `main`):
+
+- `../meniscus/agents/consumer-ui.md` — Golden Path Checklist and consumer UI recipes.
+- `../meniscus/docs/design-guide.md` — materials, static backdrop cache opt-out, and continuous animations.
+- `../meniscus/docs/design/meniscus-app.md` — especially section 8 (D-Bus portal-host pattern).
+- `../meniscus/docs/mocks/kit/` — `tokens.css`, `states.css`, `components.css`, and `controls.js`.
 
 ## Local entry points
 
@@ -34,7 +58,7 @@ text into this repository):
 | Context menus and drag-and-drop | `src/ui/menus.rs`, `src/ui/dnd.rs` | `cargo test --locked ui::` |
 | Quick preview and thumbnail cache | `src/ui/preview.rs`, `src/ui/thumbs.rs` | `cargo test --locked ui::` |
 | Picker shell and sidebar | `src/ui/picker.rs`, `src/ui/sidebar.rs` | `cargo test --locked ui::` |
-| HTML reference mock | `docs/mocks/rfiles.html` | Review against `docs/mocks/kit/` |
+| HTML reference mock | `docs/mocks/rfiles.html` | Review against `../meniscus/docs/mocks/kit/` |
 | Nix package and dev shell | `flake.nix`, `.envrc` | `nix build .# --no-link` |
 
 ## Local architecture rules
