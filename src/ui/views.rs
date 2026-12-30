@@ -405,21 +405,27 @@ fn grid_cell(
         .flex()
         .items_center()
         .justify_center()
-        .w_full()
-        .h_full()
-        .p(px(10.))
+        .w(px(44.))
+        .h(px(44.))
+        .flex_shrink_0()
         .rounded(px(tokens.radii.button))
         .bg(tile_bg)
-        .child(icons::sized_icon(entry_icon(entry), 28., icon_ink));
+        .child(icons::sized_icon(entry_icon(entry), 24., icon_ink));
     let click = on_click.clone();
     let right = on_right_click.clone();
-    Row::new(format!("file-cell-{index}"), entry.name.clone())
-        .full_width(false)
+    let cell = Row::new(format!("file-cell-{index}"), entry.name.clone())
+        .full_width(true)
         .leading(tile)
         .selected(is_selected || is_focused)
         .on_click(move |event, window, cx| click(index, event, window, cx))
         .on_right_click(move |event, window, cx| right(index, event, window, cx))
-        .build(tokens)
+        .build(tokens);
+    div()
+        .w_full()
+        .h(px(ViewConfig::default().cell_height_px))
+        .overflow_hidden()
+        .child(cell)
+        .into_any_element()
 }
 
 #[expect(
